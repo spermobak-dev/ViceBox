@@ -148,6 +148,21 @@ All outputs are placed in `./build/`:
 
 ---
 
+## 🙏 Credits & Acknowledgments
+
+ViceBox builds upon the open-source SDKs, research, and compatibility layers created by the GTA VI modding community:
+
+- **[VISE (VI Script Extender & Developer SDK)](https://github.com/letilav0/VISE)** by **[letilav0](https://github.com/letilav0)** — Core plugin host (`vise_core.dll`), C++ SDK (`vise.hpp`, `vise_game.hpp`, `vise/game_ui.hpp`), DX12 overlay/HUD API, native catalog (`1.0.2.1`), and `.disabled` plugin management.
+- **[ViceHook](https://github.com/0x000NULL/vicehook)** by **Ethan Aldrich ([0x000NULL](https://github.com/0x000NULL))** — Story VM / native research and optional `ViceHook.dll` (`blockGameInput`) input isolation support.
+- **[VODKA](https://git.gtahub.st/skuza/vodka)** by **[skuza](https://git.gtahub.st/skuza)** — Primary Windows x64 compatibility layer used for developing and testing ViceBox.
+- **[Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued)** by **[ClemEsBot1](https://git.gtahub.st/ClemEsBot1)** — Community continuation fork of VODKA.
+- **[TEQUILA](https://git.gtahub.st/github/recompdev--tequila)** by **recompdev** — Alternative GTA VI compatibility runner.
+- **[LARP More Better (LMB)](https://git.gtahub.st/larp-more-better/larp-more-better)** & the **LARP** community — Foundational compatibility layer ecosystem.
+- **[Zig](https://github.com/ziglang/zig)** — Cross-compilation toolchain used to build both 32-bit x86 and 64-bit x64 C++ proxies and plugins.
+- **[.NET & WPF](https://github.com/dotnet/wpf)** — Framework powering `ViceBoxLauncher.exe`.
+
+---
+
 ## ⚠️ Disclaimer
 
 This repository contains **only original open-source mod code and launcher tools**. No copyrighted game files, executables, assets, SDKs, or proprietary binaries are included. You must own legal copies of any games you choose to configure.

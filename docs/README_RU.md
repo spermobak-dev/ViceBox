@@ -85,6 +85,21 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 ---
 
+## 🙏 Благодарности и использованные проекты
+
+ViceBox построен на базе открытых SDK, исследований и слоёв совместимости сообщества моддеров GTA VI:
+
+- **[VISE (VI Script Extender & Developer SDK)](https://github.com/letilav0/VISE)** от **[letilav0](https://github.com/letilav0)** — загрузчик плагинов (`vise_core.dll`), C++ SDK (`vise.hpp`, `vise_game.hpp`, `vise/game_ui.hpp`), DX12 HUD/оверлей, база нативов (`1.0.2.1`) и механизм отключения плагинов `.disabled`.
+- **[ViceHook](https://github.com/0x000NULL/vicehook)** от **Ethan Aldrich ([0x000NULL](https://github.com/0x000NULL))** — исследования Story VM / нативов и опциональная поддержка `ViceHook.dll` (`blockGameInput`) для изоляции ввода.
+- **[VODKA](https://git.gtahub.st/skuza/vodka)** от **[skuza](https://git.gtahub.st/skuza)** — основной слой совместимости Windows x64, на котором разрабатывался и тестировался ViceBox.
+- **[Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued)** от **[ClemEsBot1](https://git.gtahub.st/ClemEsBot1)** — форк-продолжение VODKA от сообщества.
+- **[TEQUILA](https://git.gtahub.st/github/recompdev--tequila)** от **recompdev** — альтернативный раннер GTA VI.
+- **[LARP More Better (LMB)](https://git.gtahub.st/larp-more-better/larp-more-better)** и сообщество **LARP** — базовая экосистема слоёв совместимости.
+- **[Zig](https://github.com/ziglang/zig)** — тулчейн для кросс-компиляции 32-битных и 64-битных C++ прокси и плагинов.
+- **[.NET & WPF](https://github.com/dotnet/wpf)** — фреймворк графического лаунчера `ViceBoxLauncher.exe`.
+
+---
+
 ## ⚠️ Отказ от ответственности
 
 Репозиторий содержит **исключительно открытый исходный код мода и лаунчера**. Никаких файлов игр, ассетов, чужих бинарников или SDK в репозитории нет.
