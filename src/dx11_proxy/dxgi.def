@@ -1,0 +1,21 @@
+EXPORTS
+    CreateDXGIFactory
+    CreateDXGIFactory1
+    CreateDXGIFactory2
+    DXGIGetDebugInterface1
+    DXGIDeclareAdapterRemovalSupport
+    DXGIDisableVBlankVirtualization
+    DXGID3D10CreateDevice
+    DXGID3D10CreateLayeredDevice
+    DXGID3D10GetLayeredDeviceSize
+    DXGID3D10RegisterLayers
+    ApplyCompatResolutionQuirking
+    CompatString
+    CompatValue
+    SetAppCompatStringPointer
+    UpdateHMDEmulationStatus
+    DXGIReportAdapterConfiguration
+    DXGIDumpJournal
+    PIXBeginCapture
+    PIXEndCapture
+    PIXGetCaptureState

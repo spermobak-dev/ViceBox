@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>ViceBoxLauncher</AssemblyName>
+    <RootNamespace>ViceBoxLauncher</RootNamespace>
+    <Version>3.5.0</Version>
+    <Product>ViceBox — GTA VI 3D TV Console Launcher</Product>
+    <Description>Modern GUI launcher and mod manager for running PC games on Jason's 3D TV in GTA VI (VODKA + VISE).</Description>
+  </PropertyGroup>
+
+</Project>

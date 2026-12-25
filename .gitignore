@@ -1,0 +1,42 @@
+# Game files & local archives (NEVER commit copyrighted game assets)
+Grand Theft Auto Vice City/
+*.zip
+*.7z
+*.rar
+
+# External SDKs, toolchains & runner bundles
+sdk/
+tools/
+vise-runner/
+
+# Build artifacts & compiled binaries
+build/
+dist/
+release/
+*.asi
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+*.o
+
+# .NET / WPF build output
+launcher/**/bin/
+launcher/**/obj/
+
+# User-specific configs & logs
+vc_console.ini
+*.log
+*.tmp
+
+# IDE & OS clutter
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+.DS_Store

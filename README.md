@@ -1,0 +1,152 @@
+<div align="center">
+
+# 🎮 VICEBOX — GTA VI 3D TV Multi-Game Console
+
+**Play real PC games — including *GTA: Vice City* and Unity DX11 titles — directly on Jason's in-world 3D television in GTA VI (VODKA, Vodka Continued, TEQUILA, LARP/LMB, Anachronic + VISE).**
+
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=for-the-badge)](https://github.com/)
+[![Runtime](https://img.shields.io/badge/GTA%20VI-VODKA%20%7C%20Continued%20%7C%20TEQUILA%20%7C%20LARP%20%2B%20VISE-FF2A85?style=for-the-badge)](https://github.com/)
+[![Graphics](https://img.shields.io/badge/Engines-DirectX%208%20%26%20DirectX%2011-16C8E8?style=for-the-badge)](https://github.com/)
+[![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
+
+**English** | **[Русский (README_RU.md)](README_RU.md)**
+
+</div>
+
+---
+
+## ✨ Features
+
+- **True 3D In-World TV Display Replacement** — Hooks GTA VI's `Bink2Scarlett.dll` IAT and streams live YUV420p frames straight onto Jason's 3D TV RenderTarget (`0xA928F050`), complete with in-world lighting, reflections, and perspective.
+- **Interactive 3D TV Game Launcher** — Sit down at Jason's console and pick from up to **8 PC games** rendered directly on the TV screen using keyboard, mouse, or gamepad.
+- **Multi-Engine Support (DX8 x86 + DX11 / Unity x64)** —
+  - `d3d8.dll` + `dinput8.dll` (32-bit) for classic DirectX 8 titles like **GTA: Vice City** (`gta-vc.exe`).
+  - `dxgi.dll` (64-bit) with synthetic Win32 RawInput (`WM_INPUT`) for modern **DirectX 11 / Unity** games.
+- **100% Transparent Standalone Mode** — Proxy DLLs stay completely inactive when you launch your games normally outside GTA VI (activated only when `MOD4VC_EMBEDDED=1`).
+- **Seamless Fullscreen & Native GTA VI HUD** — Toggle fullscreen (`F11`) at any time, with bottom-right prompts styled to match GTA VI's native console HUD.
+- **In-Game Settings & Keybind Editor (`F7`)** — Live FPS/resolution/gamepad telemetry, FPS cap, TV brightness, aspect ratio, Zero-Decode fast path, and custom key rebinding.
+- **Modern GUI Launcher (`ViceBoxLauncher.exe`)** —
+  - Auto-detect or browse your **VODKA / Vodka Continued / TEQUILA / LARP (LMB) / Anachronic / Flamingo** runner folder (or any VISE-compatible GTA VI runner).
+  - Add, edit, and manage up to 8 `.exe` games with automatic 32-bit/64-bit PE detection and automatic proxy DLL installation.
+  - **One-click Mod Enable / Disable toggle** (uses VISE's native `plugins/.disabled/` folder — restores vanilla GTA VI cleanly without losing settings).
+  - **Instant RU / EN language switcher** synced between the GUI launcher and the in-game 3D TV / HUD.
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    GUI["ViceBoxLauncher.exe<br/>(WPF .NET 10 GUI)"] -- "Writes vc_console.ini<br/>Deploys .asi & proxy DLLs" --> Plugin
+
+    subgraph GTAVI["GTA VI Process (VODKA + VISE x64)"]
+        Plugin["vc_console.asi<br/>Bink2 IAT Hooks + 3D TV UI<br/>+ Input Isolation"]
+        TV["Jason's 3D TV<br/>(Bink2 YUV420p RenderTarget)"]
+        Plugin -- "Zero-Decode Fast YUV" --> TV
+    end
+
+    subgraph IPC["Shared Memory IPC"]
+        FB["Local\\Mod4ViceCity_FrameBuf_v1<br/>(Double-Buffered RGBA8 up to 1080p)"]
+        IN["Local\\Mod4ViceCity_Input_v1<br/>(Keyboard / Mouse / Gamepad)"]
+    end
+
+    subgraph Child["Embedded Child Game Process"]
+        DX8["d3d8.dll + dinput8.dll<br/>(32-bit DX8 Proxy)"]
+        DX11["dxgi.dll<br/>(64-bit DX11 + RawInput Proxy)"]
+    end
+
+    Plugin <-- "Reads frames / Writes input" --> FB
+    Plugin <-- "Forwards KBM & XInput" --> IN
+    FB <-- "Captures backbuffer" --> DX8
+    FB <-- "Captures swapchain" --> DX11
+    IN --> DX8
+    IN --> DX11
+```
+
+---
+
+## 🚀 Quick Start (Using GUI Launcher)
+
+1. Make sure your GTA VI runner (**VODKA**, **Vodka Continued**, **TEQUILA**, **LARP / LMB**, **Anachronic**, etc.) and **VISE** (`vise_core.dll`) are installed.
+2. Run **`ViceBoxLauncher.exe`** (from `build/` after building, or from a release archive).
+3. **Select your runner folder** (or click **Auto**).
+4. **Add your game `.exe`** (e.g. `gta-vc.exe` or a 64-bit DX11/Unity game) via **Select .exe...** or the **Console Games** tab.
+   - The launcher automatically detects whether the `.exe` is 32-bit (DX8) or 64-bit (DX11/Unity) and installs the matching proxy DLL(s) next to it.
+5. Choose your language (**RU** / **EN**) in the top-right bar and click **Install / Apply Changes**.
+6. Click **Launch GTA VI (VODKA)**, walk up to Jason's console, and sit down!
+
+> **Want to play vanilla GTA VI?** Just flip the **Mod Status** switch in the left sidebar of `ViceBoxLauncher.exe` to **OFF** (moves `vc_console.asi` to `plugins/.disabled/` without deleting your game list or settings).
+
+---
+
+## ⌨️ Default In-Game Controls
+
+All hotkeys can be customized in **`ViceBoxLauncher.exe`** or directly inside GTA VI via **`F7`**.
+
+| Key | Action |
+|---|---|
+| `F6` | Open / close 3D TV Game Launcher |
+| `F7` | Open / close In-Game Mod Settings & Keybinds Menu |
+| `F8` | Toggle 3D In-World TV (Bink2) / 2D Overlay mode |
+| `F9` | Stop running console game (or hold `LB + Back` on gamepad) |
+| `F11` | Toggle Fullscreen / Exit Fullscreen |
+| `← / →` or `A / D` | Select game card on the 3D TV Launcher |
+| `Enter` / `Click` / `(A)` | Launch selected game |
+| `Esc` / `(B)` | Close 3D TV Launcher |
+
+---
+
+## 🛠️ Building from Source
+
+### Prerequisites
+- **Windows 10 / 11 (x64)**
+- **[Zig](https://ziglang.org/)** (`winget install --exact --id zig.zig`) — cross-compiles both 32-bit x86 and 64-bit x64 C++ DLLs/ASI with zero MSVC hassle.
+- **VISE Developer SDK** — extract into `./sdk/` so `vise.hpp` is discoverable (or pass `-ViseSdkInclude <path>`).
+- **[.NET 10 SDK](https://dotnet.microsoft.com/)** — to build `ViceBoxLauncher.exe` (WPF GUI).
+
+### Build Command
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+All outputs are placed in `./build/`:
+- `vc_console.asi` — 64-bit VISE plugin for GTA VI
+- `d3d8.dll` & `dinput8.dll` — 32-bit DirectX 8 capture & input proxies
+- `dxgi.dll` — 64-bit DirectX 11 capture & synthetic RawInput proxy
+- `ViceBoxLauncher.exe` — Modern WPF GUI launcher & mod manager
+
+---
+
+## 📁 Repository Layout
+
+```text
+.
+├── src/
+│   ├── common/
+│   │   └── vc_ipc.h              # Shared-memory framebuffer & input IPC protocol
+│   ├── vise_plugin/
+│   │   └── vc_console.cpp        # GTA VI VISE plugin (Bink2 3D TV, 3D Launcher, HUD, F7 menu)
+│   ├── vc_proxy/
+│   │   ├── d3d8_proxy.cpp        # 32-bit DX8 capture + Win32 keyboard/mouse pump
+│   │   ├── d3d8.def
+│   │   ├── dinput8_proxy.cpp     # 32-bit DirectInput8 mouse/keyboard proxy
+│   │   └── dinput8.def
+│   └── dx11_proxy/
+│       ├── dxgi_proxy.cpp        # 64-bit DX11 SwapChain capture + Unity synthetic RawInput
+│       └── dxgi.def
+├── launcher/
+│   └── ViceBoxLauncher/          # WPF (.NET 10) modern GUI mod manager (RU/EN)
+├── build.ps1                     # Unified C++ (Zig) + WPF (.NET) build script
+├── Install-Mod.ps1               # Optional CLI installer
+├── Uninstall-Mod.ps1             # Optional CLI uninstaller
+├── vc_console.example.ini        # Clean template configuration
+├── LICENSE                       # MIT License
+├── README.md                     # English documentation
+└── README_RU.md                  # Russian documentation
+```
+
+---
+
+## ⚠️ Disclaimer
+
+This repository contains **only original open-source mod code and launcher tools**. No copyrighted game files, executables, assets, SDKs, or proprietary binaries are included. You must own legal copies of any games you choose to configure.

@@ -1,0 +1,387 @@
+#include <windows.h>
+#include <stdint.h>
+#include <string.h>
+#include "../common/vc_ipc.h"
+
+namespace {
+
+constexpr HRESULT DI_OK_VAL = 0;
+constexpr DWORD DISCL_EXCLUSIVE_VAL     = 0x00000001;
+constexpr DWORD DISCL_NONEXCLUSIVE_VAL  = 0x00000002;
+constexpr DWORD DISCL_FOREGROUND_VAL    = 0x00000004;
+constexpr DWORD DISCL_BACKGROUND_VAL    = 0x00000008;
+constexpr DWORD DIGDD_PEEK_VAL          = 0x00000001;
+
+// Standard DirectInput8 GUIDs
+const GUID kGUID_SysMouse = { 0x6F1D2B60, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
+const GUID kGUID_SysKeyboard = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
+
+struct DIDEVICEOBJECTDATA8 {
+    DWORD dwOfs;
+    DWORD dwData;
+    DWORD dwTimeStamp;
+    DWORD dwSequence;
+    UINT_PTR uAppData;
+};
+
+struct DIMOUSESTATE8 {
+    LONG lX;
+    LONG lY;
+    LONG lZ;
+    BYTE rgbButtons[4];
+};
+
+struct DIMOUSESTATE2_8 {
+    LONG lX;
+    LONG lY;
+    LONG lZ;
+    BYTE rgbButtons[8];
+};
+
+enum DevKind : int {
+    DEV_UNKNOWN = 0,
+    DEV_KEYBOARD = 1,
+    DEV_MOUSE = 2,
+};
+
+struct TrackedDevice {
+    void* ptr;
+    DevKind kind;
+    uint8_t prev_keys[256];
+    uint8_t prev_btns[8];
+    DWORD seq;
+};
+
+typedef HRESULT (WINAPI *PFN_DI8Create)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+typedef HRESULT (WINAPI *PFN_DllCanUnloadNow)(void);
+typedef HRESULT (WINAPI *PFN_DllGetClassObject)(REFCLSID, REFIID, LPVOID*);
+typedef HRESULT (WINAPI *PFN_DllReg)(void);
+typedef const void* (WINAPI *PFN_GetdfDIJoystick)(void);
+
+typedef HRESULT (WINAPI *PFN_CreateDevice)(void*, REFGUID, void**, LPUNKNOWN);
+typedef HRESULT (WINAPI *PFN_Acquire)(void*);
+typedef HRESULT (WINAPI *PFN_Unacquire)(void*);
+typedef HRESULT (WINAPI *PFN_Poll)(void*);
+typedef HRESULT (WINAPI *PFN_SetCoop)(void*, HWND, DWORD);
+typedef HRESULT (WINAPI *PFN_GetDeviceState)(void*, DWORD, LPVOID);
+typedef HRESULT (WINAPI *PFN_GetDeviceData)(void*, DWORD, DIDEVICEOBJECTDATA8*, LPDWORD, DWORD);
+
+INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
+HMODULE g_real_di8 = nullptr;
+PFN_DI8Create g_real_DirectInput8Create = nullptr;
+PFN_DllCanUnloadNow g_real_DllCanUnloadNow = nullptr;
+PFN_DllGetClassObject g_real_DllGetClassObject = nullptr;
+PFN_DllReg g_real_DllRegisterServer = nullptr;
+PFN_DllReg g_real_DllUnregisterServer = nullptr;
+PFN_GetdfDIJoystick g_real_GetdfDIJoystick = nullptr;
+
+bool g_embedded = false;
+bool g_embedded_checked = false;
+HANDLE g_input_map = nullptr;
+VcInputShm* g_input = nullptr;
+
+CRITICAL_SECTION g_lock;
+bool g_lock_init = false;
+TrackedDevice g_devs[16] = {};
+
+PFN_CreateDevice g_orig_CreateDevice = nullptr;
+PFN_Acquire g_orig_Acquire = nullptr;
+PFN_Unacquire g_orig_Unacquire = nullptr;
+PFN_Poll g_orig_Poll = nullptr;
+PFN_SetCoop g_orig_SetCoop = nullptr;
+PFN_GetDeviceState g_orig_GetDeviceState = nullptr;
+PFN_GetDeviceData g_orig_GetDeviceData = nullptr;
+
+BOOL CALLBACK load_real_di8(PINIT_ONCE, PVOID, PVOID*) {
+    wchar_t sysdir[MAX_PATH] = {};
+    UINT len = GetSystemWow64DirectoryW(sysdir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH - 20) {
+        len = GetSystemDirectoryW(sysdir, MAX_PATH);
+    }
+    if (len > 0 && len < MAX_PATH - 20) {
+        wcscat(sysdir, L"\\dinput8.dll");
+        g_real_di8 = LoadLibraryW(sysdir);
+    }
+    if (g_real_di8) {
+        g_real_DirectInput8Create = reinterpret_cast<PFN_DI8Create>(GetProcAddress(g_real_di8, "DirectInput8Create"));
+        g_real_DllCanUnloadNow = reinterpret_cast<PFN_DllCanUnloadNow>(GetProcAddress(g_real_di8, "DllCanUnloadNow"));
+        g_real_DllGetClassObject = reinterpret_cast<PFN_DllGetClassObject>(GetProcAddress(g_real_di8, "DllGetClassObject"));
+        g_real_DllRegisterServer = reinterpret_cast<PFN_DllReg>(GetProcAddress(g_real_di8, "DllRegisterServer"));
+        g_real_DllUnregisterServer = reinterpret_cast<PFN_DllReg>(GetProcAddress(g_real_di8, "DllUnregisterServer"));
+        g_real_GetdfDIJoystick = reinterpret_cast<PFN_GetdfDIJoystick>(GetProcAddress(g_real_di8, "GetdfDIJoystick"));
+    }
+    return TRUE;
+}
+
+void ensure_real_di8() {
+    InitOnceExecuteOnce(&g_init_once, load_real_di8, nullptr, nullptr);
+}
+
+bool is_embedded() {
+    if (!g_embedded_checked) {
+        char buf[16] = {};
+        DWORD n = GetEnvironmentVariableA("MOD4VC_EMBEDDED", buf, sizeof(buf));
+        g_embedded = (n == 1 && buf[0] == '1');
+        g_embedded_checked = true;
+    }
+    return g_embedded;
+}
+
+void ensure_ipc() {
+    if (g_input) return;
+    g_input_map = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, VC_IPC_INPUT_MAP_NAME);
+    if (!g_input_map) {
+        g_input_map = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                         static_cast<DWORD>(sizeof(VcInputShm)), VC_IPC_INPUT_MAP_NAME);
+    }
+    if (g_input_map) {
+        g_input = static_cast<VcInputShm*>(MapViewOfFile(g_input_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(VcInputShm)));
+        if (g_input && g_input->magic != VC_IPC_INPUT_MAGIC) {
+            g_input->magic = VC_IPC_INPUT_MAGIC;
+            g_input->version = VC_IPC_VERSION;
+        }
+    }
+}
+
+void* patch_vtable_slot(void* obj, size_t index, void* detour) {
+    void** vtbl = *reinterpret_cast<void***>(obj);
+    if (vtbl[index] == detour) return detour;
+    DWORD old_prot = 0;
+    if (!VirtualProtect(&vtbl[index], sizeof(void*), PAGE_EXECUTE_READWRITE, &old_prot)) {
+        return nullptr;
+    }
+    void* orig = vtbl[index];
+    vtbl[index] = detour;
+    VirtualProtect(&vtbl[index], sizeof(void*), old_prot, &old_prot);
+    return orig;
+}
+
+TrackedDevice* find_device(void* ptr) {
+    for (auto& d : g_devs) {
+        if (d.ptr == ptr) return &d;
+    }
+    return nullptr;
+}
+
+void track_device(void* ptr, DevKind kind) {
+    EnterCriticalSection(&g_lock);
+    for (auto& d : g_devs) {
+        if (d.ptr == ptr) {
+            d.kind = kind;
+            memset(d.prev_keys, 0, sizeof(d.prev_keys));
+            memset(d.prev_btns, 0, sizeof(d.prev_btns));
+            LeaveCriticalSection(&g_lock);
+            return;
+        }
+    }
+    for (auto& d : g_devs) {
+        if (!d.ptr) {
+            d.ptr = ptr;
+            d.kind = kind;
+            memset(d.prev_keys, 0, sizeof(d.prev_keys));
+            memset(d.prev_btns, 0, sizeof(d.prev_btns));
+            d.seq = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
+HRESULT WINAPI hook_Acquire(void*) { return DI_OK_VAL; }
+HRESULT WINAPI hook_Unacquire(void*) { return DI_OK_VAL; }
+HRESULT WINAPI hook_Poll(void*) { return DI_OK_VAL; }
+
+HRESULT WINAPI hook_SetCoop(void* self, HWND hwnd, DWORD flags) {
+    flags &= ~(DISCL_EXCLUSIVE_VAL | DISCL_FOREGROUND_VAL);
+    flags |= (DISCL_NONEXCLUSIVE_VAL | DISCL_BACKGROUND_VAL);
+    if (g_orig_SetCoop) {
+        g_orig_SetCoop(self, hwnd, flags);
+    }
+    return DI_OK_VAL;
+}
+
+HRESULT WINAPI hook_GetDeviceState(void* self, DWORD cbData, LPVOID lpvData) {
+    ensure_ipc();
+    if (!lpvData) return E_POINTER;
+    TrackedDevice* dev = find_device(self);
+    DevKind kind = dev ? dev->kind : DEV_UNKNOWN;
+
+    if (kind == DEV_KEYBOARD || (kind == DEV_UNKNOWN && cbData == 256)) {
+        if (g_input && g_input->active && cbData == 256) {
+            memcpy(lpvData, g_input->dik_keys, 256);
+        } else {
+            memset(lpvData, 0, cbData);
+        }
+        return DI_OK_VAL;
+    }
+
+    if (kind == DEV_MOUSE || (kind == DEV_UNKNOWN && (cbData == sizeof(DIMOUSESTATE8) || cbData == sizeof(DIMOUSESTATE2_8)))) {
+        memset(lpvData, 0, cbData);
+        if (g_input && g_input->active) {
+            LONG dx = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), 0);
+            LONG dy = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), 0);
+            LONG dz = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_input->mouse_dz), 0);
+            auto* ms = reinterpret_cast<DIMOUSESTATE8*>(lpvData);
+            ms->lX = dx;
+            ms->lY = dy;
+            ms->lZ = dz;
+            if (cbData >= sizeof(DIMOUSESTATE2_8)) {
+                auto* ms2 = reinterpret_cast<DIMOUSESTATE2_8*>(lpvData);
+                memcpy(ms2->rgbButtons, g_input->mouse_buttons, 8);
+            } else if (cbData >= sizeof(DIMOUSESTATE8)) {
+                memcpy(ms->rgbButtons, g_input->mouse_buttons, 4);
+            }
+        }
+        return DI_OK_VAL;
+    }
+
+    return g_orig_GetDeviceState ? g_orig_GetDeviceState(self, cbData, lpvData) : DI_OK_VAL;
+}
+
+HRESULT WINAPI hook_GetDeviceData(void* self, DWORD cbObjectData, DIDEVICEOBJECTDATA8* rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
+    ensure_ipc();
+    if (!pdwInOut) return E_POINTER;
+    TrackedDevice* dev = find_device(self);
+    if (!dev || (dev->kind != DEV_KEYBOARD && dev->kind != DEV_MOUSE)) {
+        return g_orig_GetDeviceData ? g_orig_GetDeviceData(self, cbObjectData, rgdod, pdwInOut, dwFlags) : DI_OK_VAL;
+    }
+
+    DWORD max_out = *pdwInOut;
+    bool peek = (dwFlags & DIGDD_PEEK_VAL) != 0;
+    DWORD written = 0;
+    DWORD now = GetTickCount();
+
+    if (dev->kind == DEV_KEYBOARD) {
+        uint8_t cur[256] = {};
+        if (g_input && g_input->active) memcpy(cur, g_input->dik_keys, 256);
+        for (DWORD k = 0; k < 256; ++k) {
+            uint8_t c = (cur[k] & 0x80) ? 0x80 : 0x00;
+            if (c != dev->prev_keys[k]) {
+                if (rgdod && max_out > 0 && written < max_out && cbObjectData >= 16) {
+                    uint8_t* slot = reinterpret_cast<uint8_t*>(rgdod) + written * cbObjectData;
+                    memset(slot, 0, cbObjectData);
+                    auto* ev = reinterpret_cast<DIDEVICEOBJECTDATA8*>(slot);
+                    ev->dwOfs = k;
+                    ev->dwData = c;
+                    ev->dwTimeStamp = now;
+                    ev->dwSequence = dev->seq++;
+                    written++;
+                    if (!peek) dev->prev_keys[k] = c;
+                } else if (!rgdod) {
+                    written++;
+                    if (!peek) dev->prev_keys[k] = c;
+                }
+            }
+        }
+    } else if (dev->kind == DEV_MOUSE) {
+        uint8_t cur[8] = {};
+        if (g_input && g_input->active) memcpy(cur, g_input->mouse_buttons, 8);
+        for (DWORD b = 0; b < 8; ++b) {
+            uint8_t c = (cur[b] & 0x80) ? 0x80 : 0x00;
+            if (c != dev->prev_btns[b]) {
+                if (rgdod && max_out > 0 && written < max_out && cbObjectData >= 16) {
+                    uint8_t* slot = reinterpret_cast<uint8_t*>(rgdod) + written * cbObjectData;
+                    memset(slot, 0, cbObjectData);
+                    auto* ev = reinterpret_cast<DIDEVICEOBJECTDATA8*>(slot);
+                    ev->dwOfs = 12 + b; // DIMOFS_BUTTON0 == 12
+                    ev->dwData = c;
+                    ev->dwTimeStamp = now;
+                    ev->dwSequence = dev->seq++;
+                    written++;
+                    if (!peek) dev->prev_btns[b] = c;
+                } else if (!rgdod) {
+                    written++;
+                    if (!peek) dev->prev_btns[b] = c;
+                }
+            }
+        }
+    }
+
+    *pdwInOut = written;
+    return DI_OK_VAL;
+}
+
+HRESULT WINAPI hook_CreateDevice(void* self, REFGUID rguid, void** ppDev, LPUNKNOWN pUnk) {
+    HRESULT hr = g_orig_CreateDevice(self, rguid, ppDev, pUnk);
+    if (SUCCEEDED(hr) && ppDev && *ppDev) {
+        DevKind kind = DEV_UNKNOWN;
+        if (IsEqualGUID(rguid, kGUID_SysKeyboard)) kind = DEV_KEYBOARD;
+        else if (IsEqualGUID(rguid, kGUID_SysMouse)) kind = DEV_MOUSE;
+        track_device(*ppDev, kind);
+
+        if (kind == DEV_KEYBOARD || kind == DEV_MOUSE) {
+            void* o;
+            o = patch_vtable_slot(*ppDev, 7, reinterpret_cast<void*>(hook_Acquire));
+            if (o && o != reinterpret_cast<void*>(hook_Acquire) && !g_orig_Acquire) g_orig_Acquire = reinterpret_cast<PFN_Acquire>(o);
+            o = patch_vtable_slot(*ppDev, 8, reinterpret_cast<void*>(hook_Unacquire));
+            if (o && o != reinterpret_cast<void*>(hook_Unacquire) && !g_orig_Unacquire) g_orig_Unacquire = reinterpret_cast<PFN_Unacquire>(o);
+            o = patch_vtable_slot(*ppDev, 9, reinterpret_cast<void*>(hook_GetDeviceState));
+            if (o && o != reinterpret_cast<void*>(hook_GetDeviceState) && !g_orig_GetDeviceState) g_orig_GetDeviceState = reinterpret_cast<PFN_GetDeviceState>(o);
+            o = patch_vtable_slot(*ppDev, 10, reinterpret_cast<void*>(hook_GetDeviceData));
+            if (o && o != reinterpret_cast<void*>(hook_GetDeviceData) && !g_orig_GetDeviceData) g_orig_GetDeviceData = reinterpret_cast<PFN_GetDeviceData>(o);
+            o = patch_vtable_slot(*ppDev, 13, reinterpret_cast<void*>(hook_SetCoop));
+            if (o && o != reinterpret_cast<void*>(hook_SetCoop) && !g_orig_SetCoop) g_orig_SetCoop = reinterpret_cast<PFN_SetCoop>(o);
+            o = patch_vtable_slot(*ppDev, 25, reinterpret_cast<void*>(hook_Poll));
+            if (o && o != reinterpret_cast<void*>(hook_Poll) && !g_orig_Poll) g_orig_Poll = reinterpret_cast<PFN_Poll>(o);
+        }
+    }
+    return hr;
+}
+
+} // namespace
+
+extern "C" {
+
+HRESULT WINAPI DirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID* ppvOut, LPUNKNOWN punkOuter) {
+    ensure_real_di8();
+    if (!g_real_DirectInput8Create) return E_FAIL;
+    HRESULT hr = g_real_DirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
+    if (SUCCEEDED(hr) && ppvOut && *ppvOut && is_embedded()) {
+        ensure_ipc();
+        void* orig = patch_vtable_slot(*ppvOut, 3, reinterpret_cast<void*>(hook_CreateDevice));
+        if (orig && orig != reinterpret_cast<void*>(hook_CreateDevice) && !g_orig_CreateDevice) {
+            g_orig_CreateDevice = reinterpret_cast<PFN_CreateDevice>(orig);
+        }
+    }
+    return hr;
+}
+
+HRESULT WINAPI DllCanUnloadNow(void) {
+    ensure_real_di8();
+    return g_real_DllCanUnloadNow ? g_real_DllCanUnloadNow() : S_FALSE;
+}
+
+HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
+    ensure_real_di8();
+    return g_real_DllGetClassObject ? g_real_DllGetClassObject(rclsid, riid, ppv) : E_FAIL;
+}
+
+HRESULT WINAPI DllRegisterServer(void) {
+    ensure_real_di8();
+    return g_real_DllRegisterServer ? g_real_DllRegisterServer() : E_FAIL;
+}
+
+HRESULT WINAPI DllUnregisterServer(void) {
+    ensure_real_di8();
+    return g_real_DllUnregisterServer ? g_real_DllUnregisterServer() : E_FAIL;
+}
+
+const void* WINAPI GetdfDIJoystick(void) {
+    ensure_real_di8();
+    return g_real_GetdfDIJoystick ? g_real_GetdfDIJoystick() : nullptr;
+}
+
+BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hMod);
+        InitializeCriticalSection(&g_lock);
+        g_lock_init = true;
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_input) { UnmapViewOfFile(g_input); g_input = nullptr; }
+        if (g_input_map) { CloseHandle(g_input_map); g_input_map = nullptr; }
+        if (g_lock_init) { DeleteCriticalSection(&g_lock); g_lock_init = false; }
+    }
+    return TRUE;
+}
+
+} // extern "C"
