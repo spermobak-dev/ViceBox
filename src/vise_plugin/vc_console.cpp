@@ -3904,7 +3904,7 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
             }
         };
 
-        draw_txt(px + 18.0f, py + 10.0f, "VICEBOX CONSOLE  v3.5", 20.0f, true, 1.0f, 1.0f, 1.0f, 1.0f);
+        draw_txt(px + 18.0f, py + 10.0f, "VICEBOX CONSOLE  v1.0", 20.0f, true, 1.0f, 1.0f, 1.0f, 1.0f);
 
         bool vc_on = g_console_active.load();
         bool fast_on = g_fast_bink_enabled.load(std::memory_order_relaxed) && (g_tv_attached_handle >= 0);
@@ -4227,7 +4227,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         }
     }
 
-    log_info("ViceBox Console v3.5.0 initialized (3D TV Rendered Game Launcher + RU/EN + DX8/DX11 Multi-Game)");
+    log_info("ViceBox Console v1.0.0 initialized (3D TV Rendered Game Launcher + RU/EN + DX8/DX11 Multi-Game)");
     return VISE_OK;
 }
 
