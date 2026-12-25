@@ -9,7 +9,7 @@
 [![Graphics](https://img.shields.io/badge/Engines-DirectX%208%20%26%20DirectX%2011-16C8E8?style=for-the-badge)](https://github.com/)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 
-**English** | **[Русский (README_RU.md)](README_RU.md)**
+**English** | **[Русский (docs/README_RU.md)](docs/README_RU.md)**
 
 </div>
 
@@ -142,7 +142,8 @@ All outputs are placed in `./build/`:
 ├── vc_console.example.ini        # Clean template configuration
 ├── LICENSE                       # MIT License
 ├── README.md                     # English documentation
-└── README_RU.md                  # Russian documentation
+└── docs/
+    └── README_RU.md              # Russian documentation
 ```
 
 ---

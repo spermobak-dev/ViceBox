@@ -9,7 +9,7 @@
 [![Graphics](https://img.shields.io/badge/Engines-DirectX%208%20%26%20DirectX%2011-16C8E8?style=for-the-badge)](https://github.com/)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 
-**[English (README.md)](README.md)** | **Русский**
+**[English (README.md)](../README.md)** | **Русский**
 
 </div>
 
