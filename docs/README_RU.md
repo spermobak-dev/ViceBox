@@ -17,7 +17,14 @@
 
 ## 🎬 Демонстрация работы
 
-▶ **[Смотреть видео-демо — GitHub (`ViceBox-v1.1.0-demo.mp4`, 1080p60)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)** | **[Зеркало — GTA HUB](https://git.gtahub.st/spermobak/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)** — реальный геймплей *GTA: Vice City* прямо на 3D-телевизоре в доме Джейсона в GTA VI.
+<div align="center">
+
+[![ViceBox — GTA: Vice City на 3D-телевизоре Джейсона в GTA VI](demo.webp)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)
+
+*Реальный геймплей GTA: Vice City прямо на 3D-телевизоре в доме Джейсона в GTA VI — кликните по превью для полного видео 1080p60 со звуком.*  
+▶ **[Полное видео 1080p60 — GitHub (`ViceBox-v1.1.0-demo.mp4`)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)** | **[Зеркало — GTA HUB](https://git.gtahub.st/spermobak/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)**
+
+</div>
 
 ---
 

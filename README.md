@@ -17,7 +17,14 @@
 
 ## 🎬 Gameplay Demo
 
-▶ **[Watch Gameplay Demo — GitHub (`ViceBox-v1.1.0-demo.mp4`, 1080p60)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)** | **[Mirror — GTA HUB](https://git.gtahub.st/spermobak/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)** — Real-time *GTA: Vice City* running directly on Jason's in-world 3D TV inside GTA VI.
+<div align="center">
+
+[![ViceBox — GTA: Vice City on Jason's 3D TV in GTA VI](docs/demo.webp)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)
+
+*Real-time GTA: Vice City running directly on Jason's in-world 3D TV inside GTA VI — click preview for full 1080p60 video with sound.*  
+▶ **[Full Video 1080p60 — GitHub (`ViceBox-v1.1.0-demo.mp4`)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)** | **[Mirror — GTA HUB](https://git.gtahub.st/spermobak/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)**
+
+</div>
 
 ---
 
