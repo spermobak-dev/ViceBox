@@ -1,63 +1,70 @@
 <Window x:Class="ViceBoxLauncher.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="VICEBOX — GTA VI Console Launcher"
+        Title="ViceBox"
         Icon="pack://application:,,,/Assets/vicebox.ico"
-        Width="1020" Height="700" MinWidth="920" MinHeight="640"
+        Width="1040" Height="648" MinWidth="940" MinHeight="600"
+        TextElement.Foreground="{StaticResource TextPrimary}"
+        TextElement.FontFamily="{StaticResource FontBody}"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         ResizeMode="CanResizeWithGrip"
         PreviewKeyDown="Window_PreviewKeyDown">
 
-    <Border Background="{StaticResource BgBase}" CornerRadius="16" BorderBrush="#28304B" BorderThickness="1.2">
+    <Border Background="{StaticResource BgBase}" CornerRadius="12" BorderBrush="{StaticResource BorderHairline}" BorderThickness="1">
         <Grid>
             <Grid.RowDefinitions>
-                <RowDefinition Height="4"/>
-                <RowDefinition Height="60"/>
+                <RowDefinition Height="56"/>
                 <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- Top Vice City Neon Accent Bar -->
-            <Border Grid.Row="0" Background="{StaticResource ViceGradient}" CornerRadius="16,16,0,0"/>
-
-            <!-- Custom Title Bar -->
-            <Border Grid.Row="1" Background="#0E111B" BorderBrush="#1F253B" BorderThickness="0,0,0,1" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
-                <Grid Margin="20,0,14,0">
+            <!-- Single-Line Architectural Header Bar -->
+            <Border Grid.Row="0" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="0,0,0,1" CornerRadius="12,12,0,0" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                <Grid Margin="24,0,16,0">
                     <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Image Source="pack://application:,,,/Assets/vicebox.png" Width="38" Height="38" Margin="0,0,12,0" RenderOptions.BitmapScalingMode="HighQuality"/>
-                        <StackPanel VerticalAlignment="Center">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="VICEBOX" Foreground="White" FontWeight="ExtraBold" FontSize="17" Typography.Capitals="AllSmallCaps"/>
-                                <Border Background="#231D3A" BorderBrush="#FF2A85" BorderThickness="1" CornerRadius="5" Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center">
-                                    <TextBlock Text="v1.1.0" Foreground="#FF74B1" FontSize="10.5" FontWeight="Bold"/>
-                                </Border>
-                            </StackPanel>
-                            <TextBlock x:Name="TxtSubtitle" Text="3D ТВ Мульти-игровая консоль для GTA VI (VODKA + VISE)" Foreground="{StaticResource TextSecondary}" FontSize="11.5"/>
-                        </StackPanel>
+                    <!-- Brand Wordmark (stronger presence than nav links) -->
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Image Source="pack://application:,,,/Assets/vicebox.png" Width="26" Height="26" Margin="0,0,10,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <TextBlock Text="ViceBox" FontFamily="{StaticResource FontDisplay}" Foreground="{StaticResource TextPrimary}" FontWeight="Bold" FontSize="18" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtAppVersion" Text="1.2.0" Foreground="{StaticResource TextMuted}" FontSize="13" Margin="8,2,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <!-- RU / EN Language Segmented Pill -->
-                        <Border Background="#171B2C" BorderBrush="#2A314D" BorderThickness="1" CornerRadius="8" Padding="3" Margin="0,0,14,0">
+                    <!-- Single-Line Horizontal Navigation -->
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Stretch">
+                        <RadioButton x:Name="NavOverview" Style="{StaticResource TopNavTab}" IsChecked="True" Checked="Nav_Checked">
+                            <TextBlock x:Name="TxtNavOverview" Text="Обзор"/>
+                        </RadioButton>
+                        <RadioButton x:Name="NavGames" Style="{StaticResource TopNavTab}" Checked="Nav_Checked">
+                            <TextBlock x:Name="TxtNavGames" Text="Игры"/>
+                        </RadioButton>
+                        <RadioButton x:Name="NavSettings" Style="{StaticResource TopNavTab}" Checked="Nav_Checked">
+                            <TextBlock x:Name="TxtNavSettings" Text="Настройки"/>
+                        </RadioButton>
+                    </StackPanel>
+
+                    <!-- Right Controls: Connected RU/EN Segmented Toggle + Window Chrome -->
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Background="{StaticResource BgBase}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" CornerRadius="6" Padding="2" Margin="0,0,14,0">
                             <StackPanel Orientation="Horizontal">
-                                <Button x:Name="BtnLangRu" Content="RU" Width="36" Height="24" Click="BtnLangRu_Click" Cursor="Hand" BorderThickness="0" FontSize="11.5" FontWeight="Bold">
+                                <Button x:Name="BtnLangRu" Content="RU" Width="34" Height="24" Click="BtnLangRu_Click" Cursor="Hand" BorderThickness="0" FontSize="13" FontWeight="SemiBold">
                                     <Button.Template>
                                         <ControlTemplate TargetType="Button">
-                                            <Border Background="{TemplateBinding Background}" CornerRadius="6">
+                                            <Border Background="{TemplateBinding Background}" CornerRadius="4">
                                                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             </Border>
                                         </ControlTemplate>
                                     </Button.Template>
                                 </Button>
-                                <Button x:Name="BtnLangEn" Content="EN" Width="36" Height="24" Click="BtnLangEn_Click" Cursor="Hand" BorderThickness="0" FontSize="11.5" FontWeight="Bold">
+                                <Button x:Name="BtnLangEn" Content="EN" Width="34" Height="24" Click="BtnLangEn_Click" Cursor="Hand" BorderThickness="0" FontSize="13" FontWeight="SemiBold">
                                     <Button.Template>
                                         <ControlTemplate TargetType="Button">
-                                            <Border Background="{TemplateBinding Background}" CornerRadius="6">
+                                            <Border Background="{TemplateBinding Background}" CornerRadius="4">
                                                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             </Border>
                                         </ControlTemplate>
@@ -66,381 +73,392 @@
                             </StackPanel>
                         </Border>
 
-                        <Button Style="{StaticResource ChromeBtn}" Content="─" Click="BtnMinimize_Click" Margin="0,0,4,0"/>
+                        <Button Style="{StaticResource ChromeBtn}" Content="─" Click="BtnMinimize_Click" Margin="0,0,2,0"/>
                         <Button Style="{StaticResource ChromeBtn}" Content="✕" Click="BtnClose_Click"/>
                     </StackPanel>
                 </Grid>
             </Border>
 
-            <!-- Main Body -->
-            <Grid Grid.Row="2">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="244"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
+            <!-- ==================== TAB 1: OVERVIEW WORKSPACE ==================== -->
+            <ScrollViewer x:Name="ViewOverview" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="32,26,32,24">
+                    <!-- Top Workspace Command Strip (opens directly into live console state, zero marketing banner) -->
+                    <Grid Margin="0,0,0,22">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
 
-                <!-- Left Sidebar -->
-                <Border Grid.Column="0" Background="{StaticResource BgSidebar}" BorderBrush="#1F253B" BorderThickness="0,0,1,0" CornerRadius="0,0,0,16">
-                    <Grid Margin="14,16,14,16">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="*"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
-
-                        <!-- Master Mod Enable / Disable Card -->
-                        <Border Grid.Row="0" x:Name="CardModToggle" Background="#161B2B" BorderBrush="#2C3554" BorderThickness="1.2" CornerRadius="12" Padding="14,13" Margin="0,0,0,16">
-                            <StackPanel>
-                                <TextBlock x:Name="LblModSwitchTitle" Text="Состояние мода" Foreground="{StaticResource TextSecondary}" FontSize="11.5" FontWeight="SemiBold"/>
-                                <Grid Margin="0,8,0,0">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Ellipse x:Name="DotModState" Width="9" Height="9" Fill="#22C55E" Margin="0,0,7,0"/>
-                                        <TextBlock x:Name="TxtModState" Text="МОД ВКЛЮЧЁН" Foreground="White" FontWeight="Bold" FontSize="12.5" VerticalAlignment="Center"/>
-                                    </StackPanel>
-                                    <CheckBox x:Name="ChkModEnabled" Grid.Column="1" Style="{StaticResource NeonToggle}" Click="ChkModEnabled_Click"/>
-                                </Grid>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtHeroTitle" Text="GTA: Vice City" FontFamily="{StaticResource FontDisplay}" FontSize="26" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                <TextBlock x:Name="TxtModState" Text="Мод включён" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
+                                <TextBlock Text=" · " FontSize="14" Foreground="{StaticResource TextMuted}"/>
+                                <TextBlock x:Name="TxtVodkaProc" Text="GTA VI не запущена" FontSize="14" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBlock x:Name="TxtUpdateNoticeLink" Visibility="Collapsed" Text=" · Доступно обновление" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentPrimary}" Cursor="Hand" MouseLeftButtonUp="TxtUpdateNoticeLink_Click"/>
                             </StackPanel>
-                        </Border>
-
-                        <!-- Navigation Tabs -->
-                        <StackPanel Grid.Row="1">
-                            <RadioButton x:Name="NavOverview" Style="{StaticResource NavBtn}" IsChecked="True" Checked="Nav_Checked">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="▶" Margin="0,0,9,0" Foreground="#FF2A85"/>
-                                    <TextBlock x:Name="TxtNavOverview" Text="Обзор и запуск"/>
-                                </StackPanel>
-                            </RadioButton>
-                            <RadioButton x:Name="NavGames" Style="{StaticResource NavBtn}" Checked="Nav_Checked">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="◆" Margin="0,0,9,0" Foreground="#16C8E8"/>
-                                    <TextBlock x:Name="TxtNavGames" Text="Игры на консоли"/>
-                                </StackPanel>
-                            </RadioButton>
-                            <RadioButton x:Name="NavSettings" Style="{StaticResource NavBtn}" Checked="Nav_Checked">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="⚙" Margin="0,0,9,0" Foreground="#A78BFA"/>
-                                    <TextBlock x:Name="TxtNavSettings" Text="Настройки и бинды"/>
-                                </StackPanel>
-                            </RadioButton>
                         </StackPanel>
 
-                        <!-- Bottom Status & Uninstall -->
-                        <StackPanel Grid.Row="3">
-                            <Border Background="#141826" BorderBrush="#232940" BorderThickness="1" CornerRadius="10" Padding="11,9" Margin="0,0,0,10">
-                                <StackPanel Orientation="Horizontal">
-                                    <Ellipse x:Name="DotVodkaProc" Width="8" Height="8" Fill="#64748B" Margin="0,0,8,0"/>
-                                    <TextBlock x:Name="TxtVodkaProc" Text="GTA VI (VODKA): Не запущена" Foreground="{StaticResource TextSecondary}" FontSize="11.5" TextTrimming="CharacterEllipsis"/>
-                                </StackPanel>
-                            </Border>
-                            <Button x:Name="BtnUninstall" Style="{StaticResource DangerBtn}" Content="Удалить мод" Click="BtnUninstall_Click"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="20,0,0,0">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,20,0">
+                                <TextBlock x:Name="LblModSwitchTitle" Text="Мод" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <CheckBox x:Name="ChkModEnabled" Style="{StaticResource HardwareToggle}" Click="ChkModEnabled_Click" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <Button x:Name="BtnLaunchVodka" Style="{StaticResource PrimaryBtn}" Height="42" Padding="24,0" Content="Запустить GTA VI" Click="BtnLaunchVodka_Click"/>
                         </StackPanel>
                     </Grid>
-                </Border>
 
-                <!-- Right Content Area -->
-                <Grid Grid.Column="1">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
+                    <!-- Hairline Divider -->
+                    <Border Height="1" Background="{StaticResource BorderHairline}" Margin="0,0,0,24"/>
 
-                    <!-- TAB 1: OVERVIEW & LAUNCH -->
-                    <ScrollViewer x:Name="ViewOverview" VerticalScrollBarVisibility="Auto" Padding="24,20,24,18">
-                        <StackPanel>
-                            <!-- VODKA Folder Card -->
-                            <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="13" Padding="18" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock x:Name="LblSecVodkaTitle" Text="Папка GTA VI (VODKA)" Foreground="White" FontSize="15.5" FontWeight="Bold"/>
-                                    <TextBlock x:Name="LblSecVodkaDesc" Text="Выберите папку, где находится vodka.exe и папка plugins от VISE." Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,4,0,13"/>
+                    <!-- Asymmetric Two-Column Workspace (Whitespace + 1px Vertical Divider, Zero Nested Card Cages) -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.35*"/>
+                            <ColumnDefinition Width="1"/>
+                            <ColumnDefinition Width="1*"/>
+                        </Grid.ColumnDefinitions>
 
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="TxtVodkaDir" Style="{StaticResource DarkTextBox}" TextChanged="TxtVodkaDir_TextChanged"/>
-                                        <Button x:Name="BtnBrowseVodka" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Обзор..." Margin="8,0,0,0" Click="BtnBrowseVodka_Click"/>
-                                        <Button x:Name="BtnAutoVodka" Grid.Column="2" Style="{StaticResource SecondaryBtn}" Content="Найти" Margin="6,0,0,0" Click="BtnAutoVodka_Click"/>
-                                    </Grid>
+                        <!-- Left Column: Runner & Active Console Game -->
+                        <StackPanel Grid.Column="0" Margin="0,0,28,0">
+                            <!-- Runner Section -->
+                            <TextBlock x:Name="LblSecVodkaTitle" Text="Папка раннера GTA VI" FontFamily="{StaticResource FontDisplay}" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                            <TextBlock x:Name="LblSecVodkaDesc" Text="Папка VODKA, Vodka Continued, TEQUILA или LARP с установленным VISE." FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,12" TextWrapping="Wrap"/>
 
-                                    <WrapPanel Margin="0,12,0,0">
-                                        <Border x:Name="BadgeVodka" Background="#14291F" BorderBrush="#22C55E" BorderThickness="1" CornerRadius="6" Padding="9,4" Margin="0,0,8,4">
-                                            <TextBlock x:Name="TxtBadgeVodka" Text="vodka.exe найден" Foreground="#86EFAC" FontSize="11.5" FontWeight="SemiBold"/>
-                                        </Border>
-                                        <Border x:Name="BadgeVise" Background="#14291F" BorderBrush="#22C55E" BorderThickness="1" CornerRadius="6" Padding="9,4" Margin="0,0,8,4">
-                                            <TextBlock x:Name="TxtBadgeVise" Text="VISE установлен" Foreground="#86EFAC" FontSize="11.5" FontWeight="SemiBold"/>
-                                        </Border>
-                                        <Border x:Name="BadgeBins" Background="#14291F" BorderBrush="#22C55E" BorderThickness="1" CornerRadius="6" Padding="9,4" Margin="0,0,8,4">
-                                            <TextBlock x:Name="TxtBadgeBins" Text="Файлы мода готовы" Foreground="#86EFAC" FontSize="11.5" FontWeight="SemiBold"/>
-                                        </Border>
-                                    </WrapPanel>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Quick Game EXE Selector Card -->
-                            <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="13" Padding="18" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel>
-                                            <TextBlock x:Name="LblSecQuickGameTitle" Text="Активная игра по умолчанию (.exe)" Foreground="White" FontSize="15.5" FontWeight="Bold"/>
-                                            <TextBlock x:Name="LblSecQuickGameDesc" Text="Выберите игру, которая будет выделена первой на телевизоре Джейсона, или быстро укажите другой .exe файл." Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                                        </StackPanel>
-                                        <Button x:Name="BtnManageGames" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Все игры →" VerticalAlignment="Top" Margin="12,0,0,0" Click="BtnManageGames_Click"/>
-                                    </Grid>
-
-                                    <Grid Margin="0,14,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="150"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="10"/>
-                                            <RowDefinition Height="Auto"/>
-                                        </Grid.RowDefinitions>
-
-                                        <TextBlock x:Name="LblActiveGame" Grid.Row="0" Grid.Column="0" Text="Выбранная игра:" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <ComboBox x:Name="CmbQuickGame" Grid.Row="0" Grid.Column="1" Style="{StaticResource DarkComboBox}" SelectionChanged="CmbQuickGame_SelectionChanged"/>
-
-                                        <TextBlock x:Name="LblExePath" Grid.Row="2" Grid.Column="0" Text="Путь к EXE:" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <Grid Grid.Row="2" Grid.Column="1">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBox x:Name="TxtQuickExe" Style="{StaticResource DarkTextBox}" IsReadOnly="True"/>
-                                            <Button x:Name="BtnQuickPickExe" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Выбрать .exe..." Margin="8,0,0,0" Click="BtnQuickPickExe_Click"/>
-                                        </Grid>
-                                    </Grid>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Action Buttons Card -->
-                            <Border Background="#131829" BorderBrush="#2C3554" BorderThickness="1" CornerRadius="13" Padding="18">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="10"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="10"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
-
-                                    <Button x:Name="BtnApplyInstall" Grid.Row="0" Grid.Column="0" Style="{StaticResource PrimaryBtn}" Height="44" Content="Установить / Применить настройки" Click="BtnApplyInstall_Click"/>
-                                    <Button x:Name="BtnLaunchVodka" Grid.Row="0" Grid.Column="2" Style="{StaticResource PrimaryBtn}" Background="{StaticResource PlayGradient}" Height="44" Content="Запустить GTA VI (VODKA)" Click="BtnLaunchVodka_Click"/>
-                                    <Button x:Name="BtnOpenPlugins" Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" Style="{StaticResource SecondaryBtn}" Content="Открыть папку plugins" Click="BtnOpenPlugins_Click"/>
-                                </Grid>
-                            </Border>
-                        </StackPanel>
-                    </ScrollViewer>
-
-                    <!-- TAB 2: CONSOLE GAMES LIBRARY -->
-                    <ScrollViewer x:Name="ViewGames" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="24,20,24,18">
-                        <StackPanel>
-                            <Grid Margin="0,0,0,14">
+                            <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <StackPanel>
-                                    <TextBlock x:Name="LblSecGamesTitle" Text="Библиотека игр консоли" Foreground="White" FontSize="17" FontWeight="Bold"/>
-                                    <TextBlock x:Name="LblSecGamesDesc" Text="Добавляйте до 8 игр (DirectX 8 x86 или DirectX 11 / Unity x64)." Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                                </StackPanel>
-                                <Button x:Name="BtnSyncProxies" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Обновить прокси-DLL" VerticalAlignment="Top" Margin="10,0,8,0" Click="BtnSyncProxies_Click"/>
-                                <Button x:Name="BtnAddGame" Grid.Column="2" Style="{StaticResource PrimaryBtn}" Content="+ Добавить игру (.exe)" VerticalAlignment="Top" Click="BtnAddGame_Click"/>
+                                <TextBox x:Name="TxtVodkaDir" Style="{StaticResource DarkTextBox}" TextChanged="TxtVodkaDir_TextChanged"/>
+                                <Button x:Name="BtnBrowseVodka" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Обзор" Margin="8,0,0,0" Click="BtnBrowseVodka_Click"/>
+                                <Button x:Name="BtnAutoVodka" Grid.Column="2" Style="{StaticResource QuietBtn}" Content="Найти" Margin="4,0,0,0" Click="BtnAutoVodka_Click"/>
                             </Grid>
 
-                            <!-- Inline Game Add/Edit Panel -->
-                            <Border x:Name="PanelGameEditor" Visibility="Collapsed" Background="#191F33" BorderBrush="#FF2A85" BorderThickness="1.2" CornerRadius="13" Padding="18" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock x:Name="LblEditTitle" Text="Добавить игру на консоль" Foreground="White" FontSize="15" FontWeight="Bold" Margin="0,0,0,12"/>
+                            <!-- Plain Typographic Readiness Line (zero pill capsules) -->
+                            <WrapPanel Margin="0,10,0,0">
+                                <TextBlock x:Name="TxtStatusRunner" Text="Раннер найден" FontSize="13" Foreground="{StaticResource StatusOk}"/>
+                                <TextBlock Text=" · " FontSize="13" Foreground="{StaticResource TextMuted}"/>
+                                <TextBlock x:Name="TxtStatusVise" Text="VISE установлен" FontSize="13" Foreground="{StaticResource StatusOk}"/>
+                                <TextBlock Text=" · " FontSize="13" Foreground="{StaticResource TextMuted}"/>
+                                <TextBlock x:Name="TxtStatusBins" Text="Файлы мода готовы" FontSize="13" Foreground="{StaticResource StatusOk}"/>
+                            </WrapPanel>
 
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="12"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0">
-                                            <TextBlock x:Name="LblEditName" Text="Название игры" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,0,0,5"/>
-                                            <TextBox x:Name="TxtEditName" Style="{StaticResource DarkTextBox}"/>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="2">
-                                            <TextBlock x:Name="LblEditSub" Text="Подзаголовок (на карточке ТВ)" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,0,0,5"/>
-                                            <TextBox x:Name="TxtEditSub" Style="{StaticResource DarkTextBox}"/>
-                                        </StackPanel>
-                                    </Grid>
+                            <Border Height="1" Background="{StaticResource BorderHairline}" Margin="0,22,0,22"/>
 
-                                    <TextBlock x:Name="LblEditExe" Text="Исполняемый файл (.exe)" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,12,0,5"/>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="TxtEditExe" Style="{StaticResource DarkTextBox}"/>
-                                        <Button x:Name="BtnEditBrowseExe" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Обзор..." Margin="8,0,0,0" Click="BtnEditBrowseExe_Click"/>
-                                    </Grid>
+                            <!-- Default Console Game Section -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="LblSecQuickGameTitle" Text="Игра на консоли по умолчанию" FontFamily="{StaticResource FontDisplay}" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnManageGames" Grid.Column="1" Style="{StaticResource QuietBtn}" Content="Все игры →" Click="BtnManageGames_Click"/>
+                            </Grid>
+                            <TextBlock x:Name="LblSecQuickGameDesc" Text="Запускается первой на телевизоре Джейсона." FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,14"/>
 
-                                    <Grid Margin="0,12,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="12"/>
-                                            <ColumnDefinition Width="230"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0">
-                                            <TextBlock x:Name="LblEditArgs" Text="Аргументы запуска (необязательно)" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,0,0,5"/>
-                                            <TextBox x:Name="TxtEditArgs" Style="{StaticResource DarkTextBox}"/>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="2">
-                                            <TextBlock x:Name="LblEditEngine" Text="Тип графики / Прокси-DLL" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,0,0,5"/>
-                                            <ComboBox x:Name="CmbEditEngine" Style="{StaticResource DarkComboBox}"/>
-                                        </StackPanel>
-                                    </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="132"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="10"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
 
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
-                                        <Button x:Name="BtnEditCancel" Style="{StaticResource SecondaryBtn}" Content="Отмена" Margin="0,0,8,0" Click="BtnEditCancel_Click"/>
-                                        <Button x:Name="BtnEditSave" Style="{StaticResource PrimaryBtn}" Content="Сохранить игру" Click="BtnEditSave_Click"/>
-                                    </StackPanel>
-                                </StackPanel>
-                            </Border>
+                                <TextBlock x:Name="LblActiveGame" Grid.Row="0" Grid.Column="0" Text="Активная игра" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbQuickGame" Grid.Row="0" Grid.Column="1" Style="{StaticResource DarkComboBox}" SelectionChanged="CmbQuickGame_SelectionChanged"/>
 
-                            <!-- Dynamic Game Cards Container -->
-                            <StackPanel x:Name="PanelGamesList"/>
+                                <TextBlock x:Name="LblExePath" Grid.Row="2" Grid.Column="0" Text="Файл .exe" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Grid Grid.Row="2" Grid.Column="1">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TxtQuickExe" Style="{StaticResource DarkTextBox}" IsReadOnly="True"/>
+                                    <Button x:Name="BtnQuickPickExe" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Выбрать .exe" Margin="8,0,0,0" Click="BtnQuickPickExe_Click"/>
+                                </Grid>
+                            </Grid>
+
+                            <!-- Clean Workspace Actions -->
+                            <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
+                                <Button x:Name="BtnApplyInstall" Style="{StaticResource SecondaryBtn}" Height="38" Padding="18,0" Content="Установить и применить" Click="BtnApplyInstall_Click"/>
+                                <Button x:Name="BtnOpenPlugins" Style="{StaticResource QuietBtn}" Height="38" Margin="8,0,0,0" Content="Открыть папку plugins" Click="BtnOpenPlugins_Click"/>
+                            </StackPanel>
                         </StackPanel>
-                    </ScrollViewer>
 
-                    <!-- TAB 3: SETTINGS & KEYBINDS -->
-                    <ScrollViewer x:Name="ViewSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="24,20,24,18">
+                        <!-- Vertical Hairline Divider -->
+                        <Border Grid.Column="1" Background="{StaticResource BorderHairline}"/>
+
+                        <!-- Right Column: Updates (ViceBox + VISE via GitHub & GTAHub Mirror) -->
+                        <StackPanel Grid.Column="2" Margin="28,0,0,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="LblSecUpdateTitle" Text="Обновления" FontFamily="{StaticResource FontDisplay}" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnCheckUpdate" Grid.Column="1" Style="{StaticResource QuietBtn}" Content="Проверить" Click="BtnCheckUpdate_Click"/>
+                            </Grid>
+                            <TextBlock x:Name="LblSecUpdateDesc" Text="GitHub и зеркало GTAHub для ViceBox, а также обновления VISE." FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,16" TextWrapping="Wrap"/>
+
+                            <!-- Component Status Rows (Plain Typography) -->
+                            <StackPanel>
+                                <TextBlock x:Name="TxtUpdateStatus" Text="ViceBox 1.2.0" FontSize="14" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="TxtViseUpdateStatus" Text="VISE —" FontSize="14" Foreground="{StaticResource TextSecondary}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+
+                            <!-- Progress Bar (visible only during active download/install) -->
+                            <StackPanel x:Name="PanelUpdateProgress" Visibility="Collapsed" Margin="0,14,0,0">
+                                <ProgressBar x:Name="BarUpdateProgress" Height="4" Minimum="0" Maximum="100" Value="0" Background="#242B33" Foreground="{StaticResource AccentPrimary}" BorderThickness="0"/>
+                                <TextBlock x:Name="TxtUpdateProgressDetail" Text="" Foreground="{StaticResource TextSecondary}" FontSize="13" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+
+                            <!-- Dynamic Update Action (at most one primary button) -->
+                            <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                                <Button x:Name="BtnUpdateAll" Visibility="Collapsed" Style="{StaticResource PrimaryBtn}" Height="38" Margin="0,0,10,0" Content="Обновить всё" Click="BtnUpdateAll_Click"/>
+                                <Button x:Name="BtnInstallUpdate" Visibility="Collapsed" Style="{StaticResource PrimaryBtn}" Height="38" Margin="0,0,10,0" Content="Обновить ViceBox" Click="BtnInstallUpdate_Click"/>
+                                <Button x:Name="BtnInstallVise" Visibility="Collapsed" Style="{StaticResource PrimaryBtn}" Height="38" Margin="0,0,10,0" Content="Обновить VISE" Click="BtnInstallVise_Click"/>
+                                <Button x:Name="BtnOpenRelease" Visibility="Collapsed" Style="{StaticResource QuietBtn}" Height="34" Padding="0,6" Content="Список изменений" Click="BtnOpenRelease_Click"/>
+                            </StackPanel>
+
+                            <Border Height="1" Background="{StaticResource BorderHairline}" Margin="0,20,0,16"/>
+
+                            <!-- Source Selector & Auto-Check -->
+                            <TextBlock x:Name="LblUpdateSource" Text="Источник и зеркало" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                            <ComboBox x:Name="CmbUpdateSource" Style="{StaticResource DarkComboBox}" SelectionChanged="CmbUpdateSource_SelectionChanged"/>
+
+                            <Grid Margin="0,14,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="LblAutoCheck" Text="Проверять при запуске" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <CheckBox x:Name="ChkAutoCheckUpdates" Grid.Column="1" Style="{StaticResource HardwareToggle}" Click="ChkAutoCheckUpdates_Click" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <Border Height="1" Background="{StaticResource BorderHairline}" Margin="0,20,0,14"/>
+
+                            <!-- Quiet Destructive Action -->
+                            <Button x:Name="BtnUninstall" Style="{StaticResource DangerQuietBtn}" HorizontalAlignment="Left" Padding="0,6" Content="Удалить мод из GTA VI" Click="BtnUninstall_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ==================== TAB 2: CONSOLE GAMES LIBRARY ==================== -->
+            <ScrollViewer x:Name="ViewGames" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="32,26,32,24">
+                    <Grid Margin="0,0,0,20">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
                         <StackPanel>
-                            <!-- Display & Performance Card -->
-                            <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="13" Padding="18" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock x:Name="LblSecDisplayTitle" Text="Настройки телевизора и производительности" Foreground="White" FontSize="15.5" FontWeight="Bold" Margin="0,0,0,14"/>
-
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="270"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="42"/>
-                                            <RowDefinition Height="42"/>
-                                            <RowDefinition Height="42"/>
-                                            <RowDefinition Height="42"/>
-                                            <RowDefinition Height="42"/>
-                                            <RowDefinition Height="42"/>
-                                            <RowDefinition Height="40"/>
-                                            <RowDefinition Height="40"/>
-                                            <RowDefinition Height="40"/>
-                                        </Grid.RowDefinitions>
-
-                                        <TextBlock x:Name="LblSitBehavior" Grid.Row="0" Grid.Column="0" Text="При посадке за консоль Джейсона" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <ComboBox x:Name="CmbSitBehavior" Grid.Row="0" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblOutputMode" Grid.Row="1" Grid.Column="0" Text="Режим вывода изображения" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <ComboBox x:Name="CmbOutputMode" Grid.Row="1" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblFpsLimit" Grid.Row="2" Grid.Column="0" Text="Лимит FPS игры на консоли" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <ComboBox x:Name="CmbFpsLimit" Grid.Row="2" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblAspect" Grid.Row="3" Grid.Column="0" Text="Пропорции экрана" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <ComboBox x:Name="CmbAspect" Grid.Row="3" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblBrightness" Grid.Row="4" Grid.Column="0" Text="Яркость экрана 3D ТВ" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <Grid Grid.Row="4" Grid.Column="1" VerticalAlignment="Center">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="52"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Slider x:Name="SldBrightness" Minimum="80" Maximum="130" TickFrequency="5" IsSnapToTickEnabled="True" ValueChanged="SldBrightness_ValueChanged" VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="TxtBrightnessVal" Grid.Column="1" Text="100%" Foreground="#16C8E8" FontWeight="Bold" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                        </Grid>
-
-                                        <TextBlock x:Name="LblTvStabilizer" Grid.Row="5" Grid.Column="0" Text="Авто-стабилизатор FPS у ТВ" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <ComboBox x:Name="CmbTvStabilizer" Grid.Row="5" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblBlockNative" Grid.Row="6" Grid.Column="0" Text="Блокировать встроенные игры ТВ GTA VI" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <CheckBox x:Name="ChkBlockNative" Grid.Row="6" Grid.Column="1" Style="{StaticResource NeonToggle}" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblFastBink" Grid.Row="7" Grid.Column="0" Text="Ускорение 3D ТВ (Zero-Decode Fast Path)" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <CheckBox x:Name="ChkFastBink" Grid.Row="7" Grid.Column="1" Style="{StaticResource NeonToggle}" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblScanlines" Grid.Row="8" Grid.Column="0" Text="Эффект сканлайнов (для 2D режима)" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" FontSize="13"/>
-                                        <CheckBox x:Name="ChkScanlines" Grid.Row="8" Grid.Column="1" Style="{StaticResource NeonToggle}" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-                                    </Grid>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Hotkeys Card -->
-                            <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="13" Padding="18" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <Grid Margin="0,0,0,10">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel>
-                                            <TextBlock x:Name="LblSecKeysTitle" Text="Горячие клавиши в GTA VI" Foreground="White" FontSize="15.5" FontWeight="Bold"/>
-                                            <TextBlock x:Name="LblSecKeysDesc" Text="Нажмите на кнопку с клавишей, затем нажмите нужную клавишу на клавиатуре." Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,3,0,0"/>
-                                        </StackPanel>
-                                        <Button x:Name="BtnResetKeys" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Сбросить бинды" VerticalAlignment="Top" Click="BtnResetKeys_Click"/>
-                                    </Grid>
-
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="160"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="40"/>
-                                            <RowDefinition Height="40"/>
-                                            <RowDefinition Height="40"/>
-                                            <RowDefinition Height="40"/>
-                                            <RowDefinition Height="40"/>
-                                        </Grid.RowDefinitions>
-
-                                        <TextBlock x:Name="LblKeyToggle" Grid.Row="0" Grid.Column="0" Text="Открыть меню выбора игр" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
-                                        <Button x:Name="BtnKeyToggle" Grid.Row="0" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Home" Tag="0" Click="BtnRebind_Click" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblKeyMenu" Grid.Row="1" Grid.Column="0" Text="Меню настроек мода в игре" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
-                                        <Button x:Name="BtnKeyMenu" Grid.Row="1" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="F12" Tag="1" Click="BtnRebind_Click" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblKeyFullscreen" Grid.Row="2" Grid.Column="0" Text="Полный экран / Выход" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
-                                        <Button x:Name="BtnKeyFullscreen" Grid.Row="2" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="PgUp" Tag="4" Click="BtnRebind_Click" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblKeyStop" Grid.Row="3" Grid.Column="0" Text="Закрыть запущенную игру" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
-                                        <Button x:Name="BtnKeyStop" Grid.Row="3" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="End" Tag="3" Click="BtnRebind_Click" VerticalAlignment="Center"/>
-
-                                        <TextBlock x:Name="LblKeyMode3d" Grid.Row="4" Grid.Column="0" Text="Переключить 3D ТВ / 2D оверлей" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
-                                        <Button x:Name="BtnKeyMode3d" Grid.Row="4" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="PgDn" Tag="2" Click="BtnRebind_Click" VerticalAlignment="Center"/>
-                                    </Grid>
-                                </StackPanel>
-                            </Border>
-
-                            <Button x:Name="BtnSaveSettings" Style="{StaticResource PrimaryBtn}" Height="42" Content="Сохранить настройки" Click="BtnApplyInstall_Click"/>
+                            <TextBlock x:Name="LblSecGamesTitle" Text="Библиотека игр" FontFamily="{StaticResource FontDisplay}" FontSize="24" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                            <TextBlock x:Name="LblSecGamesDesc" Text="До 8 игр на консоли: DirectX 8, DirectX 11 или захват окна. Прокси-DLL не влияют на обычный запуск." FontSize="14" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
-                    </ScrollViewer>
+                        <Button x:Name="BtnSyncProxies" Grid.Column="1" Style="{StaticResource QuietBtn}" Height="40" Content="Обновить прокси" VerticalAlignment="Center" Margin="12,0,8,0" Click="BtnSyncProxies_Click"/>
+                        <Button x:Name="BtnAddGame" Grid.Column="2" Style="{StaticResource PrimaryBtn}" Height="40" Content="+ Добавить игру" VerticalAlignment="Center" Click="BtnAddGame_Click"/>
+                    </Grid>
 
-                    <!-- Bottom Toast Notification Bar -->
-                    <Border x:Name="ToastBar" Grid.Row="1" Visibility="Collapsed" Margin="24,0,24,14" Background="#162A24" BorderBrush="#22C55E" BorderThickness="1" CornerRadius="9" Padding="14,9">
-                        <TextBlock x:Name="TxtToast" Foreground="#DCFCE7" FontSize="12.5" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                    <!-- Inline Game Editor Surface -->
+                    <Border x:Name="PanelGameEditor" Visibility="Collapsed" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderControl}" BorderThickness="1" CornerRadius="8" Padding="20" Margin="0,0,0,20">
+                        <StackPanel>
+                            <TextBlock x:Name="LblEditTitle" Text="Добавить игру" FontFamily="{StaticResource FontDisplay}" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,0,0,14"/>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="16"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock x:Name="LblEditName" Text="Название" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                    <TextBox x:Name="TxtEditName" Style="{StaticResource DarkTextBox}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock x:Name="LblEditSub" Text="Подзаголовок на ТВ" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                    <TextBox x:Name="TxtEditSub" Style="{StaticResource DarkTextBox}"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <TextBlock x:Name="LblEditExe" Text="Исполняемый файл (.exe)" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,14,0,6"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="TxtEditExe" Style="{StaticResource DarkTextBox}"/>
+                                <Button x:Name="BtnEditBrowseExe" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Обзор" Margin="8,0,0,0" Click="BtnEditBrowseExe_Click"/>
+                            </Grid>
+
+                            <Grid Margin="0,14,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="16"/>
+                                    <ColumnDefinition Width="260"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock x:Name="LblEditArgs" Text="Аргументы запуска (необязательно)" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                    <TextBox x:Name="TxtEditArgs" Style="{StaticResource DarkTextBox}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock x:Name="LblEditEngine" Text="Способ захвата" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                    <ComboBox x:Name="CmbEditEngine" Style="{StaticResource DarkComboBox}"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+                                <Button x:Name="BtnEditCancel" Style="{StaticResource QuietBtn}" Content="Отмена" Margin="0,0,8,0" Click="BtnEditCancel_Click"/>
+                                <Button x:Name="BtnEditSave" Style="{StaticResource PrimaryBtn}" Content="Сохранить" Click="BtnEditSave_Click"/>
+                            </StackPanel>
+                        </StackPanel>
                     </Border>
-                </Grid>
-            </Grid>
+
+                    <Border Height="1" Background="{StaticResource BorderHairline}"/>
+
+                    <!-- Clean Editorial List of Games (1px row dividers, zero boxed card walls) -->
+                    <StackPanel x:Name="PanelGamesList"/>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ==================== TAB 3: SETTINGS & KEYBINDS ==================== -->
+            <ScrollViewer x:Name="ViewSettings" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="32,26,32,24">
+                    <Grid Margin="0,0,0,22">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock x:Name="LblSecDisplayTitle" Text="Настройки экрана и управления" FontFamily="{StaticResource FontDisplay}" FontSize="24" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                            <TextBlock x:Name="LblSecKeysDesc" Text="Изменения записываются в plugins/vc_console.ini при сохранении." FontSize="14" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
+                        </StackPanel>
+                        <Button x:Name="BtnSaveSettings" Grid.Column="1" Style="{StaticResource PrimaryBtn}" Height="40" Content="Сохранить настройки" VerticalAlignment="Center" Click="BtnApplyInstall_Click"/>
+                    </Grid>
+
+                    <Border Height="1" Background="{StaticResource BorderHairline}" Margin="0,0,0,24"/>
+
+                    <!-- Two-Column Settings Layout -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.35*"/>
+                            <ColumnDefinition Width="1"/>
+                            <ColumnDefinition Width="1*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Left: Display & Performance -->
+                        <StackPanel Grid.Column="0" Margin="0,0,28,0">
+                            <TextBlock x:Name="LblSubDisplay" Text="Экран и производительность" FontFamily="{StaticResource FontDisplay}" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,0,0,14"/>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="220"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="42"/>
+                                    <RowDefinition Height="42"/>
+                                    <RowDefinition Height="42"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock x:Name="LblSitBehavior" Grid.Row="0" Grid.Column="0" Text="При посадке за консоль" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbSitBehavior" Grid.Row="0" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblOutputMode" Grid.Row="1" Grid.Column="0" Text="Режим вывода" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbOutputMode" Grid.Row="1" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblFpsLimit" Grid.Row="2" Grid.Column="0" Text="Лимит FPS игры" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbFpsLimit" Grid.Row="2" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblAspect" Grid.Row="3" Grid.Column="0" Text="Пропорции экрана" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbAspect" Grid.Row="3" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblBrightness" Grid.Row="4" Grid.Column="0" Text="Яркость 3D ТВ" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Grid Grid.Row="4" Grid.Column="1" VerticalAlignment="Center">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="48"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Slider x:Name="SldBrightness" Minimum="80" Maximum="130" TickFrequency="5" IsSnapToTickEnabled="True" ValueChanged="SldBrightness_ValueChanged" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="TxtBrightnessVal" Grid.Column="1" Text="100%" FontSize="14" Foreground="{StaticResource TextPrimary}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                </Grid>
+
+                                <TextBlock x:Name="LblTvStabilizer" Grid.Row="5" Grid.Column="0" Text="Стабилизатор FPS у ТВ" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbTvStabilizer" Grid.Row="5" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblBlockNative" Grid.Row="6" Grid.Column="0" Text="Скрыть встроенные игры ТВ" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <CheckBox x:Name="ChkBlockNative" Grid.Row="6" Grid.Column="1" Style="{StaticResource HardwareToggle}" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblFastBink" Grid.Row="7" Grid.Column="0" Text="Ускорение 3D ТВ (Bink)" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <CheckBox x:Name="ChkFastBink" Grid.Row="7" Grid.Column="1" Style="{StaticResource HardwareToggle}" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblScanlines" Grid.Row="8" Grid.Column="0" Text="Сканлайны (2D режим)" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <CheckBox x:Name="ChkScanlines" Grid.Row="8" Grid.Column="1" Style="{StaticResource HardwareToggle}" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                            </Grid>
+                        </StackPanel>
+
+                        <Border Grid.Column="1" Background="{StaticResource BorderHairline}"/>
+
+                        <!-- Right: Hotkeys -->
+                        <StackPanel Grid.Column="2" Margin="28,0,0,0">
+                            <Grid Margin="0,0,0,14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="LblSecKeysTitle" Text="Горячие клавиши" FontFamily="{StaticResource FontDisplay}" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnResetKeys" Grid.Column="1" Style="{StaticResource QuietBtn}" Content="Сбросить" Click="BtnResetKeys_Click"/>
+                            </Grid>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="120"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock x:Name="LblKeyToggle" Grid.Row="0" Grid.Column="0" Text="Меню выбора игр" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnKeyToggle" Grid.Row="0" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Home" Tag="0" Click="BtnRebind_Click" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblKeyMenu" Grid.Row="1" Grid.Column="0" Text="Меню настроек мода" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnKeyMenu" Grid.Row="1" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="F12" Tag="1" Click="BtnRebind_Click" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblKeyFullscreen" Grid.Row="2" Grid.Column="0" Text="Полный экран" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnKeyFullscreen" Grid.Row="2" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="PgUp" Tag="4" Click="BtnRebind_Click" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblKeyStop" Grid.Row="3" Grid.Column="0" Text="Закрыть игру" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnKeyStop" Grid.Row="3" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="End" Tag="3" Click="BtnRebind_Click" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblKeyMode3d" Grid.Row="4" Grid.Column="0" Text="Режим 3D ТВ / 2D" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnKeyMode3d" Grid.Row="4" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="PgDn" Tag="2" Click="BtnRebind_Click" VerticalAlignment="Center"/>
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- Minimal Bottom Toast Bar -->
+            <Border x:Name="ToastBar" Grid.Row="2" Visibility="Collapsed" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="0,1,0,0" CornerRadius="0,0,12,12" Padding="32,12">
+                <TextBlock x:Name="TxtToast" Foreground="{StaticResource StatusOk}" FontSize="13" FontWeight="Medium" TextWrapping="Wrap"/>
+            </Border>
         </Grid>
     </Border>
 </Window>

@@ -75,10 +75,19 @@ public class ModConfig
     public uint KeyFullscreen { get; set; } = 33;  // PgUp
 }
 
+public enum UpdateSourceMode
+{
+    Auto = 0,       // GitHub primary -> GTAHub mirror fallback
+    GitHubOnly = 1, // github.com/spermobak-dev/ViceBox
+    GtaHubOnly = 2  // git.gtahub.st/spermobak/ViceBox
+}
+
 public class LauncherPrefs
 {
     public string VodkaDir { get; set; } = "";
     public string Language { get; set; } = "ru";
+    public bool AutoCheckUpdates { get; set; } = true;
+    public UpdateSourceMode UpdateSource { get; set; } = UpdateSourceMode.Auto;
 }
 
 public enum ModInstallState

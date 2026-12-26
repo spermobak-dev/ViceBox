@@ -152,6 +152,42 @@ public class ModManagerService
         return (null, "Runner");
     }
 
+    /// <summary>
+    /// Returns the GUI executable to start when clicking "Launch".
+    /// Prefers companion GUI launchers (e.g. vodka-launcher.exe) over CLI-only runners (vodka.exe).
+    /// </summary>
+    public (string? ExePath, string RunnerName) DetectLaunchTarget(string? dir)
+    {
+        var (runnerExe, runnerName) = DetectRunner(dir);
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return (runnerExe, runnerName);
+
+        var guiLauncherPatterns = new[]
+        {
+            "vodka-launcher*.exe",
+            "vodka_launcher*.exe",
+            "tequila-launcher*.exe",
+            "larp-launcher*.exe",
+            "*-launcher*.exe"
+        };
+
+        foreach (var pattern in guiLauncherPatterns)
+        {
+            try
+            {
+                foreach (var match in Directory.GetFiles(dir, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    var fn = Path.GetFileNameWithoutExtension(match).ToLowerInvariant();
+                    if (!IgnoredExePrefixes.Any(p => fn.StartsWith(p)))
+                        return (match, runnerName);
+                }
+            }
+            catch { }
+        }
+
+        return (runnerExe, runnerName);
+    }
+
     public string? AutoDetectVodkaDir()
     {
         var drives = DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed).Select(d => d.Name);

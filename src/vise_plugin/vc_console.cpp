@@ -2,6 +2,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <emmintrin.h>
 
 #include <atomic>
@@ -56,22 +58,26 @@ constexpr uint64_t kRvaBinkClose                = 0x67941c0ULL;
 constexpr uint64_t kRvaBinkDoFrame              = 0x67941c8ULL;
 constexpr uint64_t kRvaBinkDoFrameAsyncMulti    = 0x67941d0ULL;
 constexpr uint64_t kRvaBinkDoFrameAsyncWait     = 0x67941d8ULL;
+constexpr uint64_t kRvaBinkGoto                 = 0x6794200ULL;
 constexpr uint64_t kRvaBinkNextFrame            = 0x6794208ULL;
 constexpr uint64_t kRvaBinkOpenWithOptions      = 0x6794210ULL;
 constexpr uint64_t kRvaBinkPause                = 0x6794218ULL;
 constexpr uint64_t kRvaBinkRegisterFrameBuffers = 0x6794220ULL;
 constexpr uint64_t kRvaBinkSetVolume            = 0x6794248ULL;
+constexpr uint64_t kRvaBinkShouldSkip           = 0x6794258ULL;
 constexpr uint64_t kRvaBinkWait                 = 0x6794268ULL;
 
 typedef void    (*PFN_BinkClose)(void* bink);
 typedef void    (*PFN_BinkDoFrame)(void* bink);
 typedef int32_t (*PFN_BinkDoFrameAsyncMulti)(void* bink, uint32_t* bink_threads, int32_t thread_count);
 typedef int32_t (*PFN_BinkDoFrameAsyncWait)(void* bink, int32_t us);
+typedef void    (*PFN_BinkGoto)(void* bink, uint32_t frame, int32_t flags);
 typedef void    (*PFN_BinkNextFrame)(void* bink);
 typedef void*   (*PFN_BinkOpenWithOptions)(const char* name, const void* opts, uint32_t flags);
 typedef int32_t (*PFN_BinkPause)(void* bink, int32_t pause);
 typedef void    (*PFN_BinkRegisterFrameBuffers)(void* bink, BinkFrameBuffers* set);
 typedef void    (*PFN_BinkSetVolume)(void* bink, uint32_t track_id, int32_t volume);
+typedef int32_t (*PFN_BinkShouldSkip)(void* bink);
 typedef int32_t (*PFN_BinkWait)(void* bink);
 
 // Minimal XInput definitions (no <xinput.h> dependency)
@@ -291,19 +297,45 @@ PFN_BinkClose                g_orig_BinkClose = nullptr;
 PFN_BinkDoFrame              g_orig_BinkDoFrame = nullptr;
 PFN_BinkDoFrameAsyncMulti    g_orig_BinkDoFrameAsyncMulti = nullptr;
 PFN_BinkDoFrameAsyncWait     g_orig_BinkDoFrameAsyncWait = nullptr;
+PFN_BinkGoto                 g_orig_BinkGoto = nullptr;
 PFN_BinkNextFrame            g_orig_BinkNextFrame = nullptr;
 PFN_BinkOpenWithOptions      g_orig_BinkOpenWithOptions = nullptr;
 PFN_BinkPause                g_orig_BinkPause = nullptr;
 PFN_BinkRegisterFrameBuffers g_orig_BinkRegisterFrameBuffers = nullptr;
 PFN_BinkSetVolume            g_orig_BinkSetVolume = nullptr;
+PFN_BinkShouldSkip           g_orig_BinkShouldSkip = nullptr;
 PFN_BinkWait                 g_orig_BinkWait = nullptr;
 
 std::atomic<void*>    g_tv_bink_ptr{nullptr};
+std::atomic<BinkFrameBuffers*> g_tv_fb_ptr{nullptr};
 std::atomic<uint32_t> g_capture_bink_tid{0};
+std::atomic<uint32_t> g_boosted_bink_tid{0};
+std::atomic<uint64_t> g_pause_probe_until_ms{0};
+std::atomic<int32_t>  g_tv_last_injected_seq{-1};
+std::atomic<int32_t>  g_tv_bink_seq{-1};
+std::atomic<uint64_t> g_last_bink_decode_ms{0};
 std::atomic<int>      g_fast_bink_enabled{1};
 std::atomic<int>      g_keep_aspect_3d{0};
 std::atomic<int>      g_tv_brightness_pct{100};
 std::atomic<uint32_t> g_tv_inject_count{0};
+std::atomic<uint32_t> g_tv_decode_count{0};
+std::atomic<uint32_t> g_tv_direct_count{0};
+std::atomic<uint32_t> g_tv_binkwait_count{0};
+std::atomic<uint32_t> g_other_binkwait_count{0};
+uint32_t g_gta_tick_count = 0;
+int g_gta_fps_measured = 0;
+int g_bw_fps_measured = 0;
+int g_obw_fps_measured = 0;
+int g_dec_fps_measured = 0;
+int g_dir_fps_measured = 0;
+uint32_t g_fps_last_bw_cnt = 0;
+uint32_t g_fps_last_obw_cnt = 0;
+uint32_t g_fps_last_dec_cnt = 0;
+uint32_t g_fps_last_dir_cnt = 0;
+std::atomic<int32_t>  g_perf_fn_before{-1};
+std::atomic<int32_t>  g_perf_fn_after{-1};
+std::atomic<int32_t>  g_perf_active_streams{0};
+std::atomic<uint32_t> g_last_yuv_us{0};
 int g_vc_fps_measured = 0;
 int g_tv_fps_measured = 0;
 uint32_t g_fps_last_vc_seq = 0;
@@ -479,21 +511,28 @@ std::atomic<uint32_t> g_last_inject_us{0};
 double g_perf_log_accum_s = 0.0;
 double g_vol_probe_cooldown_s = 0.0;
 
-// Cached CPU YUV420p buffer & 16-byte aligned scratch rows (protected by g_bink_lock — zero stack pressure on worker threads)
-int32_t g_yuv_seq = -1;
-uint32_t g_yuv_w = 0;
-uint32_t g_yuv_h = 0;
-int g_yuv_bright = -1;
+// Double-buffered background SSE2 YUV420p pipeline (zero RGB->YUV CPU time on GTA VI Bink threads!)
+struct YuvPlaneBuf {
+    int32_t seq = -1;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    int bright = -1;
+    std::vector<uint8_t> y;
+    std::vector<uint8_t> cr;
+    std::vector<uint8_t> cb;
+};
+YuvPlaneBuf g_yuv_buf[2];
+SRWLOCK g_yuv_slot_lock[2] = { SRWLOCK_INIT, SRWLOCK_INIT };
+std::atomic<int> g_yuv_active_idx{0};
+std::atomic<bool> g_yuv_worker_stop{false};
+HANDLE g_yuv_worker_thread = nullptr;
+
 uint32_t g_lut_src_w = 0;
 uint32_t g_lut_y_w = 0;
 uint32_t g_lut_c_w = 0;
 int g_lut_aspect = -1;
 uint32_t g_y_dst_x0 = 0, g_y_dst_w = 0;
 uint32_t g_c_dst_x0 = 0, g_c_dst_w = 0;
-uint8_t g_y_bright_lut[256] = {};
-std::vector<uint8_t> g_yuv_y;
-std::vector<uint8_t> g_yuv_cr;
-std::vector<uint8_t> g_yuv_cb;
 uint32_t g_sx_y[4096];
 uint32_t g_sx_c[4096];
 alignas(16) uint8_t g_row_y[4096];
@@ -1029,11 +1068,15 @@ bool validate_plane_set_once(const BinkFramePlaneSet& ps, uint32_t y_w, uint32_t
            is_writable_ptr(cb_dst + static_cast<size_t>(c_h - 1) * cb_pitch + (c_w - 1));
 }
 
-void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t src_h,
+void write_yuv_into_plane_set(BinkFramePlaneSet& ps, const YuvPlaneBuf& yuv,
                               uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h, bool already_validated) {
     if (!already_validated && !validate_plane_set_once(ps, y_w, y_h, c_w, c_h)) {
         return;
     }
+
+    const uint32_t src_w = yuv.w;
+    const uint32_t src_h = yuv.h;
+    if (src_w < 2 || src_h < 2) return;
 
     uint32_t y_pitch  = ps.YPlane.BufferPitch  ? ps.YPlane.BufferPitch  : y_w;
     uint32_t cr_pitch = ps.cRPlane.BufferPitch ? ps.cRPlane.BufferPitch : c_w;
@@ -1086,7 +1129,7 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
     for (uint32_t y = 0; y < y_h; ++y) {
         uint32_t sy = (y * src_h) / y_h;
         if (sy != last_sy) {
-            const uint8_t* srow = g_yuv_y.data() + static_cast<size_t>(sy) * src_w;
+            const uint8_t* srow = yuv.y.data() + static_cast<size_t>(sy) * src_w;
             if (fast_1x_y) {
                 memcpy(g_row_y, srow, y_w);
             } else if (fast_3x_y) {
@@ -1106,8 +1149,8 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
     for (uint32_t y = 0; y < c_h; ++y) {
         uint32_t sy = (y * src_ch) / c_h;
         if (sy != last_sy) {
-            const uint8_t* sr_cr = g_yuv_cr.data() + static_cast<size_t>(sy) * src_cw;
-            const uint8_t* sr_cb = g_yuv_cb.data() + static_cast<size_t>(sy) * src_cw;
+            const uint8_t* sr_cr = yuv.cr.data() + static_cast<size_t>(sy) * src_cw;
+            const uint8_t* sr_cb = yuv.cb.data() + static_cast<size_t>(sy) * src_cw;
             if (fast_1x_c) {
                 memcpy(g_row_cr, sr_cr, c_w);
                 memcpy(g_row_cb, sr_cb, c_w);
@@ -1142,6 +1185,324 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
                 memset(a_dst + static_cast<size_t>(y) * a_pitch, 0xFF, y_w);
             }
         }
+    }
+}
+
+// Calibrated RGB -> YUV420p color matrix (inverted from the active Bink movie's YUV->RGB table at bink+0x60;
+// defaults to BT.709 studio range matching GTA VI's 1080p Bink2 TV shaders).
+struct YuvColorMatrix {
+    // Base float coefficients (0..1 RGB -> 0..1 Y/Cb/Cr)
+    float yr = 0.182586f,  yg = 0.614231f,  yb = 0.062007f,  y_off  = 16.0f / 255.0f;
+    float cbr = -0.100644f, cbg = -0.338572f, cbb = 0.439216f, cb_off = 128.0f / 255.0f;
+    float crr = 0.439216f,  crg = -0.398942f, crb = -0.040274f, cr_off = 128.0f / 255.0f;
+    // Pre-scaled 8-bit fixed-point chroma coefficients (* 256)
+    int16_t kCbR = -26, kCbG = -87, kCbB = 112, kCbOff = 128;
+    int16_t kCrR = 112, kCrG = -102, kCrB = -10, kCrOff = 128;
+    int16_t kYOff = 16;
+};
+YuvColorMatrix g_yuv_mat{};
+SRWLOCK g_yuv_mat_lock = SRWLOCK_INIT;
+std::atomic<uint32_t> g_yuv_mat_ver{1};
+
+void calibrate_bink_yuv_matrix(void* bink) {
+    if (!bink || !is_readable_ptr(static_cast<const uint8_t*>(bink) + 0x60) ||
+        !is_readable_ptr(static_cast<const uint8_t*>(bink) + 0x9F)) {
+        return;
+    }
+    const float* tbl = reinterpret_cast<const float*>(static_cast<const uint8_t*>(bink) + 0x60);
+    // Bink2 header +0x60 layout: Cr[0..2], Cb[4..6], Add[8..10], Y[12..14]
+    double m[3][3];
+    double add[3];
+    for (int i = 0; i < 3; ++i) {
+        float yv = tbl[12 + i], cbv = tbl[4 + i], crv = tbl[0 + i], av = tbl[8 + i];
+        if (!std::isfinite(yv) || !std::isfinite(cbv) || !std::isfinite(crv) || !std::isfinite(av)) return;
+        if (yv < 0.8f || yv > 1.4f || std::fabs(cbv) > 3.0f || std::fabs(crv) > 3.0f || std::fabs(av) > 3.0f) return;
+        m[i][0] = yv;
+        m[i][1] = cbv;
+        m[i][2] = crv;
+        add[i]  = av;
+    }
+    auto cof = [&](int r0, int c0, int r1, int c1) { return m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]; };
+    double det = m[0][0] * cof(1, 1, 2, 2) - m[0][1] * cof(1, 0, 2, 2) + m[0][2] * cof(1, 0, 2, 1);
+    if (!std::isfinite(det) || std::fabs(det) < 0.05) return;
+
+    double adj[3][3] = {
+        {  cof(1, 1, 2, 2), -cof(0, 1, 2, 2),  cof(0, 1, 1, 2) },
+        { -cof(1, 0, 2, 2),  cof(0, 0, 2, 2), -cof(0, 0, 1, 2) },
+        {  cof(1, 0, 2, 1), -cof(0, 0, 2, 1),  cof(0, 0, 1, 1) }
+    };
+    double inv[3][4];
+    for (int r = 0; r < 3; ++r) {
+        double off = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            inv[r][c] = adj[r][c] / det;
+            off -= inv[r][c] * add[c];
+        }
+        inv[r][3] = off;
+    }
+    // Sanity-check inverted luma row is positive & bounded
+    if (inv[0][0] < 0.05 || inv[0][1] < 0.25 || inv[0][2] < 0.01 ||
+        (inv[0][0] + inv[0][1] + inv[0][2]) > 1.25) {
+        return;
+    }
+
+    YuvColorMatrix nm{};
+    nm.yr  = static_cast<float>(inv[0][0]); nm.yg  = static_cast<float>(inv[0][1]);
+    nm.yb  = static_cast<float>(inv[0][2]); nm.y_off  = static_cast<float>(inv[0][3]);
+    nm.cbr = static_cast<float>(inv[1][0]); nm.cbg = static_cast<float>(inv[1][1]);
+    nm.cbb = static_cast<float>(inv[1][2]); nm.cb_off = static_cast<float>(inv[1][3]);
+    nm.crr = static_cast<float>(inv[2][0]); nm.crg = static_cast<float>(inv[2][1]);
+    nm.crb = static_cast<float>(inv[2][2]); nm.cr_off = static_cast<float>(inv[2][3]);
+
+    auto q8 = [](float v) -> int16_t {
+        int iv = static_cast<int>(std::lround(v * 256.0f));
+        return static_cast<int16_t>(std::clamp(iv, -118, 118));
+    };
+    nm.kCbR   = q8(nm.cbr); nm.kCbG = q8(nm.cbg); nm.kCbB = q8(nm.cbb);
+    nm.kCrR   = q8(nm.crr); nm.kCrG = q8(nm.crg); nm.kCrB = q8(nm.crb);
+    nm.kYOff  = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(nm.y_off * 255.0f)), 0, 64));
+    nm.kCbOff = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(nm.cb_off * 255.0f)), 64, 192));
+    nm.kCrOff = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(nm.cr_off * 255.0f)), 64, 192));
+
+    AcquireSRWLockExclusive(&g_yuv_mat_lock);
+    g_yuv_mat = nm;
+    ReleaseSRWLockExclusive(&g_yuv_mat_lock);
+    g_yuv_mat_ver.fetch_add(1, std::memory_order_release);
+
+    char msg[192];
+    snprintf(msg, sizeof(msg),
+             "vc_console: Calibrated Bink YUV matrix (Y=%.3f/%.3f/%.3f black=%d Cb=%d/%d/%d Cr=%d/%d/%d)",
+             nm.yr, nm.yg, nm.yb, static_cast<int>(nm.kYOff),
+             static_cast<int>(nm.kCbR), static_cast<int>(nm.kCbG), static_cast<int>(nm.kCbB),
+             static_cast<int>(nm.kCrR), static_cast<int>(nm.kCrG), static_cast<int>(nm.kCrB));
+    log_info(msg);
+}
+
+// Full-SSE2 RGBA -> YUV420p converter (calibrated Bink color matrix, vectorized Luma AND Chroma on background CPU thread!)
+void convert_rgba_to_yuv420_sse2(const uint8_t* src, uint32_t src_w, uint32_t src_h, int bright, int32_t seq, YuvPlaneBuf& dst) {
+    const size_t npix = static_cast<size_t>(src_w) * static_cast<size_t>(src_h);
+    const uint32_t src_cw = (src_w + 1u) >> 1;
+    const uint32_t src_ch = (src_h + 1u) >> 1;
+    const size_t nchr = static_cast<size_t>(src_cw) * static_cast<size_t>(src_ch);
+    if (dst.y.size() < npix) dst.y.resize(npix);
+    if (dst.cr.size() < nchr) {
+        dst.cr.resize(nchr);
+        dst.cb.resize(nchr);
+    }
+
+    AcquireSRWLockShared(&g_yuv_mat_lock);
+    const YuvColorMatrix mat = g_yuv_mat;
+    ReleaseSRWLockShared(&g_yuv_mat_lock);
+
+    // Brightness-scaled 7-bit integer Y weights (sum <= 165 -> 165*255+64 = 42139 < 65535, zero unsigned overflow!)
+    const float bscale = static_cast<float>(bright) * (128.0f / 100.0f);
+    const int16_t kR = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(mat.yr * bscale)), 1, 90));
+    const int16_t kG = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(mat.yg * bscale)), 1, 140));
+    const int16_t kB = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(mat.yb * bscale)), 1, 40));
+    const int16_t y_off = mat.kYOff;
+    const __m128i vMaskFF = _mm_set1_epi32(0xFF);
+    const __m128i vKR = _mm_set1_epi16(kR);
+    const __m128i vKG = _mm_set1_epi16(kG);
+    const __m128i vKB = _mm_set1_epi16(kB);
+    const __m128i v64 = _mm_set1_epi16(64);
+    const __m128i vYOff = _mm_set1_epi16(y_off);
+
+    uint8_t* dy = dst.y.data();
+    const uint8_t* p = src;
+    size_t i = 0;
+    for (; i + 8 <= npix; i += 8, p += 32) {
+        __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+        __m128i r16 = _mm_packs_epi32(_mm_and_si128(p0, vMaskFF), _mm_and_si128(p1, vMaskFF));
+        __m128i g16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 8), vMaskFF),
+                                      _mm_and_si128(_mm_srli_epi32(p1, 8), vMaskFF));
+        __m128i b16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 16), vMaskFF),
+                                      _mm_and_si128(_mm_srli_epi32(p1, 16), vMaskFF));
+        __m128i sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r16, vKR), _mm_mullo_epi16(g16, vKG)),
+                                    _mm_add_epi16(_mm_mullo_epi16(b16, vKB), v64));
+        __m128i y16 = _mm_add_epi16(_mm_srli_epi16(sum, 7), vYOff);
+        __m128i y8  = _mm_packus_epi16(y16, y16);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dy + i), y8);
+    }
+    for (; i < npix; ++i, p += 4) {
+        int32_t yv = ((static_cast<int32_t>(kR) * p[0] + static_cast<int32_t>(kG) * p[1] +
+                       static_cast<int32_t>(kB) * p[2] + 64) >> 7) + y_off;
+        dy[i] = clamp_u8(yv);
+    }
+
+    // Vectorized SSE2 4:2:0 subsampled chroma (8 chroma pixels = 16 src pixels / 64 bytes per iteration!)
+    const __m128i vCbR = _mm_set1_epi16(mat.kCbR);
+    const __m128i vCbG = _mm_set1_epi16(mat.kCbG);
+    const __m128i vCbB = _mm_set1_epi16(mat.kCbB);
+    const __m128i vCrR = _mm_set1_epi16(mat.kCrR);
+    const __m128i vCrG = _mm_set1_epi16(mat.kCrG);
+    const __m128i vCrB = _mm_set1_epi16(mat.kCrB);
+    const __m128i v128 = _mm_set1_epi16(128);
+    const __m128i vCbOff = _mm_set1_epi16(mat.kCbOff);
+    const __m128i vCrOff = _mm_set1_epi16(mat.kCrOff);
+
+    uint8_t* dcb = dst.cb.data();
+    uint8_t* dcr = dst.cr.data();
+    const size_t row_bytes = static_cast<size_t>(src_w) * 4u;
+    for (uint32_t cy = 0; cy < src_ch; ++cy) {
+        const uint8_t* rp = src + static_cast<size_t>(cy * 2u) * row_bytes;
+        uint8_t* rcb = dcb + static_cast<size_t>(cy) * src_cw;
+        uint8_t* rcr = dcr + static_cast<size_t>(cy) * src_cw;
+        uint32_t cx = 0;
+        for (; cx + 8u <= src_cw; cx += 8u, rp += 64) {
+            // Load 16 RGBA pixels and pick the 8 even pixels (0,2,4,6, 8,10,12,14) via shuffle_ps
+            __m128 a0 = _mm_loadu_ps(reinterpret_cast<const float*>(rp));
+            __m128 a1 = _mm_loadu_ps(reinterpret_cast<const float*>(rp + 16));
+            __m128 a2 = _mm_loadu_ps(reinterpret_cast<const float*>(rp + 32));
+            __m128 a3 = _mm_loadu_ps(reinterpret_cast<const float*>(rp + 48));
+            __m128i e0 = _mm_castps_si128(_mm_shuffle_ps(a0, a1, _MM_SHUFFLE(2, 0, 2, 0)));
+            __m128i e1 = _mm_castps_si128(_mm_shuffle_ps(a2, a3, _MM_SHUFFLE(2, 0, 2, 0)));
+
+            __m128i r16 = _mm_packs_epi32(_mm_and_si128(e0, vMaskFF), _mm_and_si128(e1, vMaskFF));
+            __m128i g16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(e0, 8), vMaskFF),
+                                          _mm_and_si128(_mm_srli_epi32(e1, 8), vMaskFF));
+            __m128i b16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(e0, 16), vMaskFF),
+                                          _mm_and_si128(_mm_srli_epi32(e1, 16), vMaskFF));
+
+            __m128i cb16 = _mm_add_epi16(_mm_srai_epi16(
+                _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r16, vCbR), _mm_mullo_epi16(g16, vCbG)),
+                              _mm_add_epi16(_mm_mullo_epi16(b16, vCbB), v128)), 8), vCbOff);
+            __m128i cr16 = _mm_add_epi16(_mm_srai_epi16(
+                _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r16, vCrR), _mm_mullo_epi16(g16, vCrG)),
+                              _mm_add_epi16(_mm_mullo_epi16(b16, vCrB), v128)), 8), vCrOff);
+
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(rcb + cx), _mm_packus_epi16(cb16, cb16));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(rcr + cx), _mm_packus_epi16(cr16, cr16));
+        }
+        for (; cx < src_cw; ++cx, rp += 8) {
+            int32_t r = rp[0], g = rp[1], b = rp[2];
+            rcb[cx] = clamp_u8(((mat.kCbR * r + mat.kCbG * g + mat.kCbB * b + 128) >> 8) + mat.kCbOff);
+            rcr[cx] = clamp_u8(((mat.kCrR * r + mat.kCrG * g + mat.kCrB * b + 128) >> 8) + mat.kCrOff);
+        }
+    }
+
+    dst.seq = seq;
+    dst.w = src_w;
+    dst.h = src_h;
+    dst.bright = bright + static_cast<int>(g_yuv_mat_ver.load(std::memory_order_acquire) * 1000u);
+}
+
+inline bool is_tv_feed_active() {
+    return g_launcher_active.load(std::memory_order_relaxed) ||
+           g_console_active.load(std::memory_order_relaxed);
+}
+
+bool prepare_latest_yuv_if_needed() {
+    if (!g_bink_3d_enabled.load(std::memory_order_relaxed) || !is_tv_feed_active()) return false;
+    if (g_boot_198f_active.load(std::memory_order_relaxed)) return false;
+
+    bool use_ui = g_launcher_active.load(std::memory_order_relaxed) ||
+                  !(g_frame && g_frame->vc_ready);
+    int bright = g_tv_brightness_pct.load(std::memory_order_relaxed);
+    int bright_key = bright + static_cast<int>(g_yuv_mat_ver.load(std::memory_order_acquire) * 1000u);
+    int cur_active = g_yuv_active_idx.load(std::memory_order_acquire);
+
+    int32_t cur_seq = 0;
+    uint32_t src_w = 0, src_h = 0;
+    const uint8_t* src = nullptr;
+
+    if (use_ui) {
+        if (!g_tv_ui_lock_init) return false;
+        cur_seq = 0x40000000 + g_tv_ui_seq.load(std::memory_order_acquire);
+        if (g_yuv_buf[cur_active].seq == cur_seq && g_yuv_buf[cur_active].bright == bright_key) return false;
+        EnterCriticalSection(&g_tv_ui_lock);
+        if (g_tv_ui_rgba.size() != kTvUiW * kTvUiH * 4u) {
+            LeaveCriticalSection(&g_tv_ui_lock);
+            return false;
+        }
+        src_w = kTvUiW;
+        src_h = kTvUiH;
+        src = g_tv_ui_rgba.data();
+    } else {
+        cur_seq = g_frame->write_seq;
+        if (g_yuv_buf[cur_active].seq == cur_seq && g_yuv_buf[cur_active].bright == bright_key) return false;
+        int32_t slot = g_frame->active_slot & 1;
+        src_w = g_frame->slot_w[slot];
+        src_h = g_frame->slot_h[slot];
+        if (src_w < 2 || src_h < 2 || src_w > VC_IPC_MAX_W || src_h > VC_IPC_MAX_H) return false;
+        src = g_frame->pixels[slot];
+    }
+
+    int wr = cur_active ^ 1;
+    LARGE_INTEGER t0{}, t1{};
+    if (g_qpc_freq > 0) QueryPerformanceCounter(&t0);
+
+    AcquireSRWLockExclusive(&g_yuv_slot_lock[wr]);
+    convert_rgba_to_yuv420_sse2(src, src_w, src_h, bright, cur_seq, g_yuv_buf[wr]);
+    ReleaseSRWLockExclusive(&g_yuv_slot_lock[wr]);
+
+    if (use_ui) LeaveCriticalSection(&g_tv_ui_lock);
+
+    g_yuv_active_idx.store(wr, std::memory_order_release);
+
+    if (g_qpc_freq > 0 && t0.QuadPart != 0) {
+        QueryPerformanceCounter(&t1);
+        uint32_t us = static_cast<uint32_t>(((t1.QuadPart - t0.QuadPart) * 1000000LL) / g_qpc_freq);
+        g_last_yuv_us.store(us, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+// High-rate (500-1000 Hz) mouse button sampler so quick LMB/RMB clicks are never dropped
+// even if the host window or VODKA's raw-input thread intercepts Win32 mouse messages.
+void fast_poll_mouse_buttons() {
+    if (!g_input || !g_input->active) return;
+    if (!g_console_active.load(std::memory_order_relaxed) ||
+        g_calib_active.load(std::memory_order_relaxed) ||
+        g_launcher_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    static constexpr int kMbVk[3] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+    static uint8_t prev_async[3] = {};
+    uint64_t now_ms = GetTickCount64();
+    for (int b = 0; b < 3; ++b) {
+        uint8_t cur = (GetAsyncKeyState(kMbVk[b]) & 0x8000) ? 1u : 0u;
+        if (cur && !prev_async[b]) {
+            uint64_t until = now_ms + 75ULL;
+            if (until > g_mb_hold_until_ms[b].load(std::memory_order_relaxed)) {
+                g_mb_hold_until_ms[b].store(until, std::memory_order_relaxed);
+            }
+        }
+        prev_async[b] = cur;
+        bool down = (cur != 0) ||
+                    (g_wnd_mb_down[b].load(std::memory_order_relaxed) != 0) ||
+                    (now_ms < g_mb_hold_until_ms[b].load(std::memory_order_relaxed));
+        g_input->mouse_buttons[b] = down ? 0x80 : 0x00;
+    }
+}
+
+DWORD WINAPI yuv_worker_thread_proc(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    while (!g_yuv_worker_stop.load(std::memory_order_relaxed)) {
+        fast_poll_mouse_buttons();
+        if (!is_tv_feed_active() || !g_bink_3d_enabled.load(std::memory_order_relaxed)) {
+            Sleep(g_console_active.load(std::memory_order_relaxed) ? 2 : 25);
+            continue;
+        }
+        if (!prepare_latest_yuv_if_needed()) {
+            Sleep(1);
+        }
+    }
+    return 0;
+}
+
+void ensure_yuv_worker_started() {
+    if (g_yuv_worker_thread) return;
+    g_yuv_worker_stop.store(false, std::memory_order_relaxed);
+    g_yuv_worker_thread = CreateThread(nullptr, 0, yuv_worker_thread_proc, nullptr, 0, nullptr);
+}
+
+void stop_yuv_worker() {
+    g_yuv_worker_stop.store(true, std::memory_order_relaxed);
+    if (g_yuv_worker_thread) {
+        WaitForSingleObject(g_yuv_worker_thread, 500);
+        CloseHandle(g_yuv_worker_thread);
+        g_yuv_worker_thread = nullptr;
     }
 }
 
@@ -1383,65 +1744,86 @@ void render_3d_tv_launcher_buffer(bool loading_mode) {
     ReleaseDC(nullptr, screen_dc);
 }
 
-inline bool is_tv_feed_active() {
-    return g_launcher_active.load(std::memory_order_relaxed) ||
-           g_console_active.load(std::memory_order_relaxed);
+// Boost RAGE's Bink movie thread priority once so it never gets starved to 2-3 Hz
+// by vodka.exe's Priority-12/15 threads or HIGH_PRIORITY_CLASS child games!
+void boost_bink_thread_once() {
+    uint32_t tid = GetCurrentThreadId();
+    uint32_t prev_tid = g_boosted_bink_tid.load(std::memory_order_relaxed);
+    if (tid == prev_tid) return;
+    if (!g_boosted_bink_tid.compare_exchange_strong(prev_tid, tid, std::memory_order_acq_rel)) return;
+
+    HANDLE hthr = GetCurrentThread();
+    int old_prio = GetThreadPriority(hthr);
+    bool mmcss_ok = false;
+    HMODULE avrt = LoadLibraryA("avrt.dll");
+    if (avrt) {
+        typedef HANDLE (WINAPI *PFN_AvSetMmA)(LPCSTR, LPDWORD);
+        typedef BOOL   (WINAPI *PFN_AvSetPrio)(HANDLE, int);
+        auto fn_set = reinterpret_cast<PFN_AvSetMmA>(GetProcAddress(avrt, "AvSetMmThreadCharacteristicsA"));
+        auto fn_pri = reinterpret_cast<PFN_AvSetPrio>(GetProcAddress(avrt, "AvSetMmThreadPriority"));
+        if (fn_set) {
+            DWORD task_idx = 0;
+            HANDLE hTask = fn_set("Games", &task_idx);
+            if (hTask) {
+                mmcss_ok = true;
+                if (fn_pri) fn_pri(hTask, 1 /* AVRT_PRIORITY_HIGH */);
+            }
+        }
+    }
+    if (!mmcss_ok && old_prio < THREAD_PRIORITY_HIGHEST) {
+        SetThreadPriority(hthr, THREAD_PRIORITY_HIGHEST);
+    }
+    int new_prio = GetThreadPriority(hthr);
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "vc_console: Boosted RAGE Bink thread (tid=%u prio=%d->%d mmcss=%d)",
+             tid, old_prio, new_prio, mmcss_ok ? 1 : 0);
+    log_info(msg);
 }
 
-void inject_vc_frame_into_bink(BinkEntry& e, bool force_all_slots = false) {
+void inject_vc_frame_into_bink(BinkEntry& e, bool force_all_slots = false, bool from_bink_decode = true) {
     if (!g_bink_3d_enabled.load(std::memory_order_relaxed) || !is_tv_feed_active()) return;
     if (g_boot_198f_active.load(std::memory_order_relaxed)) return;
     if (!e.fb || !is_readable_ptr(e.fb)) return;
     // Never touch GTA VI's 198-frame console boot logo clip
     if (e.mov_frames == 198) return;
-    // Once we identified the exact TV Bink* stream, ONLY write to that ONE stream (eliminates 80% CPU/PCIe lag!)
+    // Once we identified the exact TV Bink* stream, ONLY write to that ONE stream (eliminates 75% CPU/PCIe traffic!)
     void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
     if (tv_ptr && e.bink != tv_ptr) return;
+    if (tv_ptr && e.bink == tv_ptr) {
+        g_tv_fb_ptr.store(e.fb, std::memory_order_release);
+    }
 
     bool use_ui = g_launcher_active.load(std::memory_order_relaxed) ||
                   !(g_frame && g_frame->vc_ready);
-    int32_t cur_seq = 0;
-    uint32_t src_w = 0, src_h = 0;
-    const uint8_t* src = nullptr;
-
-    if (use_ui) {
-        if (!g_tv_ui_lock_init) return;
-        EnterCriticalSection(&g_tv_ui_lock);
-        if (g_tv_ui_rgba.size() != kTvUiW * kTvUiH * 4u) {
-            LeaveCriticalSection(&g_tv_ui_lock);
-            return;
-        }
-        cur_seq = 0x40000000 + g_tv_ui_seq.load(std::memory_order_acquire);
-        src_w = kTvUiW;
-        src_h = kTvUiH;
-        src = g_tv_ui_rgba.data();
-    } else {
-        cur_seq = g_frame->write_seq;
-        int32_t slot = g_frame->active_slot & 1;
-        src_w = g_frame->slot_w[slot];
-        src_h = g_frame->slot_h[slot];
-        if (src_w < 1 || src_h < 1 || src_w > VC_IPC_MAX_W || src_h > VC_IPC_MAX_H) return;
-        src = g_frame->pixels[slot];
-    }
+    int32_t cur_seq = use_ui ? (0x40000000 + g_tv_ui_seq.load(std::memory_order_acquire))
+                             : g_frame->write_seq;
 
     int bright = g_tv_brightness_pct.load(std::memory_order_relaxed);
+    int bright_key = bright + static_cast<int>(g_yuv_mat_ver.load(std::memory_order_acquire) * 1000u);
     int aspect = g_keep_aspect_3d.load(std::memory_order_relaxed);
-    bool settings_changed = (bright != g_yuv_bright || aspect != g_lut_aspect);
+    int ridx = g_yuv_active_idx.load(std::memory_order_acquire);
+
+    // If background YUV thread hasn't caught up yet (first frame or instant brightness tweak), convert inline once
+    if (g_yuv_buf[ridx].seq != cur_seq || g_yuv_buf[ridx].bright != bright_key) {
+        prepare_latest_yuv_if_needed();
+        ridx = g_yuv_active_idx.load(std::memory_order_acquire);
+    }
+
+    bool settings_changed = (aspect != g_lut_aspect);
     if (!force_all_slots && !e.dirty_after_decode && !settings_changed && e.last_vc_seq == cur_seq) {
-        if (use_ui) LeaveCriticalSection(&g_tv_ui_lock);
+        if (from_bink_decode && (!tv_ptr || e.bink == tv_ptr)) {
+            g_tv_bink_seq.store(cur_seq, std::memory_order_relaxed);
+            g_last_bink_decode_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            g_tv_decode_count.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
 
     BinkFrameBuffers* fb = e.fb;
-    if (fb->TotalFrames < 1 || fb->TotalFrames > 3) {
-        if (use_ui) LeaveCriticalSection(&g_tv_ui_lock);
-        return;
-    }
+    if (fb->TotalFrames < 1 || fb->TotalFrames > 3) return;
     int32_t fn = fb->FrameNum;
-    if (fn < 0 || fn >= fb->TotalFrames) {
-        if (use_ui) LeaveCriticalSection(&g_tv_ui_lock);
-        return;
-    }
+    if (fn < 0 || fn >= fb->TotalFrames) return;
 
     uint32_t y_w = fb->YABufferWidth;
     uint32_t y_h = fb->YABufferHeight;
@@ -1449,101 +1831,43 @@ void inject_vc_frame_into_bink(BinkEntry& e, bool force_all_slots = false) {
     uint32_t c_h = fb->cRcBBufferHeight;
     if (y_w < 16 || y_h < 16 || y_w > 4096 || y_h > 4096 ||
         c_w < 8 || c_h < 8 || c_w > 4096 || c_h > 4096) {
-        if (use_ui) LeaveCriticalSection(&g_tv_ui_lock);
         return;
     }
 
-    if (g_yuv_bright != bright) {
-        for (int i = 0; i < 256; ++i) {
-            int v = ((i - 16) * bright) / 100 + 16;
-            g_y_bright_lut[i] = clamp_u8(v);
-        }
-        g_yuv_bright = bright;
-        g_yuv_seq = -1;
+    AcquireSRWLockShared(&g_yuv_slot_lock[ridx]);
+    const YuvPlaneBuf& yuv = g_yuv_buf[ridx];
+    if (yuv.w < 2 || yuv.h < 2 || yuv.y.empty()) {
+        ReleaseSRWLockShared(&g_yuv_slot_lock[ridx]);
+        return;
     }
-
-    // Fast SSE2 Luma (8 pixels/iter) + 4:2:0 quarter-res Chroma conversion (6x lower CPU load!)
-    if (g_yuv_seq != cur_seq || g_yuv_w != src_w || g_yuv_h != src_h) {
-        const size_t npix = static_cast<size_t>(src_w) * static_cast<size_t>(src_h);
-        const uint32_t src_cw = (src_w + 1u) >> 1;
-        const uint32_t src_ch = (src_h + 1u) >> 1;
-        const size_t nchr = static_cast<size_t>(src_cw) * static_cast<size_t>(src_ch);
-        if (g_yuv_y.size() < npix) g_yuv_y.resize(npix);
-        if (g_yuv_cr.size() < nchr) {
-            g_yuv_cr.resize(nchr);
-            g_yuv_cb.resize(nchr);
-        }
-
-        // Brightness-scaled 7-bit integer Y weights (sum <= 143 -> 143*255+64 = 36529 < 65535, zero overflow!)
-        const int16_t kR = static_cast<int16_t>((66 * bright + 100) / 200);
-        const int16_t kG = static_cast<int16_t>((129 * bright + 100) / 200);
-        const int16_t kB = static_cast<int16_t>((25 * bright + 100) / 200);
-        const __m128i vMaskFF = _mm_set1_epi32(0xFF);
-        const __m128i vKR = _mm_set1_epi16(kR);
-        const __m128i vKG = _mm_set1_epi16(kG);
-        const __m128i vKB = _mm_set1_epi16(kB);
-        const __m128i v64 = _mm_set1_epi16(64);
-        const __m128i v16 = _mm_set1_epi16(16);
-
-        uint8_t* dy = g_yuv_y.data();
-        const uint8_t* p = src;
-        size_t i = 0;
-        for (; i + 8 <= npix; i += 8, p += 32) {
-            __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-            __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
-            __m128i r16 = _mm_packs_epi32(_mm_and_si128(p0, vMaskFF), _mm_and_si128(p1, vMaskFF));
-            __m128i g16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 8), vMaskFF),
-                                          _mm_and_si128(_mm_srli_epi32(p1, 8), vMaskFF));
-            __m128i b16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 16), vMaskFF),
-                                          _mm_and_si128(_mm_srli_epi32(p1, 16), vMaskFF));
-            __m128i sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r16, vKR), _mm_mullo_epi16(g16, vKG)),
-                                        _mm_add_epi16(_mm_mullo_epi16(b16, vKB), v64));
-            __m128i y16 = _mm_add_epi16(_mm_srli_epi16(sum, 7), v16);
-            __m128i y8  = _mm_packus_epi16(y16, y16);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(dy + i), y8);
-        }
-        for (; i < npix; ++i, p += 4) {
-            int32_t yv = ((static_cast<int32_t>(kR) * p[0] + static_cast<int32_t>(kG) * p[1] +
-                           static_cast<int32_t>(kB) * p[2] + 64) >> 7) + 16;
-            dy[i] = clamp_u8(yv);
-        }
-
-        // 4:2:0 subsampled chroma (even rows & even columns = 4x fewer pixels!)
-        uint8_t* dcb = g_yuv_cb.data();
-        uint8_t* dcr = g_yuv_cr.data();
-        const size_t row_bytes = static_cast<size_t>(src_w) * 4u;
-        for (uint32_t cy = 0; cy < src_ch; ++cy) {
-            const uint8_t* rp = src + static_cast<size_t>(cy * 2u) * row_bytes;
-            uint8_t* rcb = dcb + static_cast<size_t>(cy) * src_cw;
-            uint8_t* rcr = dcr + static_cast<size_t>(cy) * src_cw;
-            for (uint32_t cx = 0; cx < src_cw; ++cx, rp += 8) {
-                int32_t r = rp[0], g = rp[1], b = rp[2];
-                rcb[cx] = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                rcr[cx] = static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-            }
-        }
-
-        g_yuv_seq = cur_seq;
-        g_yuv_w = src_w;
-        g_yuv_h = src_h;
-    }
-    if (use_ui) LeaveCriticalSection(&g_tv_ui_lock);
+    uint32_t src_w = yuv.w;
+    uint32_t src_h = yuv.h;
+    int32_t yuv_seq = yuv.seq;
 
     LARGE_INTEGER t_inj0{};
     if (g_qpc_freq > 0) QueryPerformanceCounter(&t_inj0);
 
-    // Always write BOTH double-buffer slots when locked to 1 TV stream (or TotalFrames <= 2):
-    // eliminates 100% of stale-slot ping-pong stutter with _mm_stream_si128 (<0.5ms total)!
-    bool write_all = force_all_slots || !e.logged_inject || settings_changed || (fb->TotalFrames <= 2);
+    // Single-slot ping-pong on steady-state frames: write ONLY the next inactive slot (cuts PCIe/RAM traffic in HALF
+    // from 6.6 MB to 3.3 MB -> ~0.35ms, zero tearing on the GPU's active slot!), then flip fb->FrameNum cleanly!
+    bool write_all = force_all_slots || !e.logged_inject || settings_changed;
     if (write_all) {
         for (int32_t f = 0; f < fb->TotalFrames; ++f) {
             bool valid = (e.valid_slots_mask & (1u << f)) != 0;
-            write_yuv_into_plane_set(fb->Frames[f], src_w, src_h, y_w, y_h, c_w, c_h, valid);
+            write_yuv_into_plane_set(fb->Frames[f], yuv, y_w, y_h, c_w, c_h, valid);
         }
+        g_perf_fn_before.store(fn, std::memory_order_relaxed);
+        g_perf_fn_after.store(fn, std::memory_order_relaxed);
     } else {
-        bool valid = (e.valid_slots_mask & (1u << fn)) != 0;
-        write_yuv_into_plane_set(fb->Frames[fn], src_w, src_h, y_w, y_h, c_w, c_h, valid);
+        int32_t next_fn = (fb->TotalFrames > 1) ? ((fn + 1) % fb->TotalFrames) : 0;
+        bool valid = (e.valid_slots_mask & (1u << next_fn)) != 0;
+        write_yuv_into_plane_set(fb->Frames[next_fn], yuv, y_w, y_h, c_w, c_h, valid);
+        // Publish newly filled slot to RAGE (write_yuv_into_plane_set already issued _mm_sfence())
+        fb->FrameNum = next_fn;
+        g_perf_fn_before.store(fn, std::memory_order_relaxed);
+        g_perf_fn_after.store(next_fn, std::memory_order_relaxed);
     }
+
+    ReleaseSRWLockShared(&g_yuv_slot_lock[ridx]);
 
     if (g_qpc_freq > 0 && t_inj0.QuadPart != 0) {
         LARGE_INTEGER t_inj1{};
@@ -1552,15 +1876,23 @@ void inject_vc_frame_into_bink(BinkEntry& e, bool force_all_slots = false) {
         g_last_inject_us.store(us, std::memory_order_relaxed);
     }
 
-    e.last_vc_seq = cur_seq;
+    e.last_vc_seq = yuv_seq;
     e.dirty_after_decode = false;
-    g_last_bink_inject_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    uint64_t now_ms = GetTickCount64();
     if (!tv_ptr || e.bink == tv_ptr) {
+        g_tv_last_injected_seq.store(yuv_seq, std::memory_order_relaxed);
         g_tv_inject_count.fetch_add(1, std::memory_order_relaxed);
+        if (from_bink_decode) {
+            g_tv_bink_seq.store(yuv_seq, std::memory_order_relaxed);
+            g_last_bink_decode_ms.store(now_ms, std::memory_order_relaxed);
+            g_tv_decode_count.fetch_add(1, std::memory_order_relaxed);
+        }
     }
+    g_last_bink_inject_ms.store(now_ms, std::memory_order_relaxed);
 
     if (!e.logged_inject) {
         e.logged_inject = true;
+        g_perf_active_streams.fetch_add(1, std::memory_order_relaxed);
         BinkFramePlaneSet& ps = fb->Frames[fn];
         char msg[288];
         snprintf(msg, sizeof(msg),
@@ -1657,6 +1989,11 @@ inline bool is_fast_path_bink(void* bink, uint32_t mov_frames) {
 }
 
 void hook_BinkDoFrame(void* bink) {
+    void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
+    if (tv_ptr && bink != tv_ptr) {
+        if (g_orig_BinkDoFrame) g_orig_BinkDoFrame(bink);
+        return;
+    }
     if (bink && g_bink_lock_init && is_tv_feed_active()) {
         EnterCriticalSection(&g_bink_lock);
         if (BinkEntry* e = find_bink(bink)) {
@@ -1669,7 +2006,7 @@ void hook_BinkDoFrame(void* bink) {
         LeaveCriticalSection(&g_bink_lock);
     }
     if (g_orig_BinkDoFrame) g_orig_BinkDoFrame(bink);
-    if (bink && g_bink_lock_init) {
+    if (bink && g_bink_lock_init && is_tv_feed_active()) {
         EnterCriticalSection(&g_bink_lock);
         if (BinkEntry* e = find_bink(bink)) {
             e->dirty_after_decode = true;
@@ -1680,12 +2017,15 @@ void hook_BinkDoFrame(void* bink) {
 }
 
 int32_t hook_BinkDoFrameAsyncMulti(void* bink, uint32_t* bink_threads, int32_t thread_count) {
-    if (bink && g_bink_lock_init) {
+    void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
+    if (tv_ptr && bink != tv_ptr) {
+        return g_orig_BinkDoFrameAsyncMulti ? g_orig_BinkDoFrameAsyncMulti(bink, bink_threads, thread_count) : 1;
+    }
+    if (bink && g_bink_lock_init && is_tv_feed_active()) {
         EnterCriticalSection(&g_bink_lock);
         if (BinkEntry* e = find_bink(bink)) {
             if (e->logged_inject && is_fast_path_bink(bink, e->mov_frames)) {
-                // Zero-Decode Fast Path: skip decoding GTA VI's 1080p Bink frame and write VC directly!
-                inject_vc_frame_into_bink(*e, false);
+                // Zero-Decode Fast Path: defer single-slot YUV laydown to BinkDoFrameAsyncWait (instant return here!)
                 e->fast_decoded = true;
                 LeaveCriticalSection(&g_bink_lock);
                 return 1;
@@ -1699,11 +2039,16 @@ int32_t hook_BinkDoFrameAsyncMulti(void* bink, uint32_t* bink_threads, int32_t t
 }
 
 int32_t hook_BinkDoFrameAsyncWait(void* bink, int32_t us) {
+    void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
+    if (tv_ptr && bink != tv_ptr) {
+        return g_orig_BinkDoFrameAsyncWait ? g_orig_BinkDoFrameAsyncWait(bink, us) : 1;
+    }
     if (bink && g_bink_lock_init && is_tv_feed_active()) {
         EnterCriticalSection(&g_bink_lock);
         if (BinkEntry* e = find_bink(bink)) {
             if (e->fast_decoded) {
                 e->fast_decoded = false;
+                inject_vc_frame_into_bink(*e, false, true);
                 LeaveCriticalSection(&g_bink_lock);
                 return 1;
             }
@@ -1711,80 +2056,123 @@ int32_t hook_BinkDoFrameAsyncWait(void* bink, int32_t us) {
         LeaveCriticalSection(&g_bink_lock);
     }
     int32_t done = g_orig_BinkDoFrameAsyncWait ? g_orig_BinkDoFrameAsyncWait(bink, us) : 1;
-    if (done != 0 && bink && g_bink_lock_init) {
+    if (done != 0 && bink && g_bink_lock_init && is_tv_feed_active()) {
         EnterCriticalSection(&g_bink_lock);
         if (BinkEntry* e = find_bink(bink)) {
-            inject_vc_frame_into_bink(*e, false);
+            inject_vc_frame_into_bink(*e, false, true);
         }
         LeaveCriticalSection(&g_bink_lock);
     }
     return done;
 }
 
+void hook_BinkGoto(void* bink, uint32_t frame, int32_t flags) {
+    void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
+    if (tv_ptr && bink == tv_ptr && g_fast_bink_enabled.load(std::memory_order_relaxed) &&
+        is_tv_feed_active() && !g_boot_198f_active.load(std::memory_order_relaxed)) {
+        return; // Prevent GTA VI from seeking/resetting our locked TV Bink stream mid-gameplay!
+    }
+    if (g_orig_BinkGoto) g_orig_BinkGoto(bink, frame, flags);
+}
+
 void hook_BinkNextFrame(void* bink) {
-    BinkFrameBuffers* fb_ptr = nullptr;
-    int32_t fn_before = -1;
+    void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
+    if (tv_ptr && bink != tv_ptr) {
+        if (g_orig_BinkNextFrame) g_orig_BinkNextFrame(bink);
+        return;
+    }
     if (bink && g_bink_3d_enabled.load(std::memory_order_relaxed) && is_tv_feed_active() &&
         is_readable_ptr(bink) && is_writable_ptr(static_cast<uint8_t*>(bink) + 0x20)) {
         uint32_t* hdr = static_cast<uint32_t*>(bink);
         uint32_t mov_frames = hdr[2];
         if (mov_frames >= 30 && mov_frames != 198) {
             hdr[8] |= 0x80u; // offset +0x20: BINKWILLLOOP
-            // Keep fast-path TV Bink stream pinned away from EOF so GTA VI never closes & reopens clips mid-play!
+            if (tv_ptr && bink == tv_ptr && is_fast_path_bink(bink, mov_frames) &&
+                g_last_bink_decode_ms.load(std::memory_order_relaxed) != 0) {
+                // Single-slot ping-pong already flipped fb->FrameNum cleanly inside inject_vc_frame_into_bink!
+                return;
+            }
             if (is_fast_path_bink(bink, mov_frames) && mov_frames >= 60 && hdr[3] >= mov_frames - 4u) {
                 hdr[3] = 2u; // offset +0x0C: bink->FrameNum (1-based)
             }
         }
-        if (g_bink_lock_init) {
-            EnterCriticalSection(&g_bink_lock);
-            if (BinkEntry* e = find_bink(bink)) {
-                fb_ptr = e->fb;
-                if (fb_ptr && is_readable_ptr(fb_ptr)) fn_before = fb_ptr->FrameNum;
+    }
+    if (g_orig_BinkNextFrame) g_orig_BinkNextFrame(bink);
+}
+
+int32_t hook_BinkShouldSkip(void* bink) {
+    if (bink && g_fast_bink_enabled.load(std::memory_order_relaxed) &&
+        is_tv_feed_active() && !g_boot_198f_active.load(std::memory_order_relaxed)) {
+        void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
+        if (tv_ptr && bink == tv_ptr) {
+            return 0; // Never let RAGE spin-skip frames on the locked TV stream!
+        }
+    }
+    return g_orig_BinkShouldSkip ? g_orig_BinkShouldSkip(bink) : 0;
+}
+
+int32_t hook_BinkWait(void* bink) {
+    // Lock-free 1:1 frame sync for the TV Bink stream (NEVER blocks GTA VI threads on g_bink_lock!)
+    if (bink && g_fast_bink_enabled.load(std::memory_order_relaxed) &&
+        is_tv_feed_active() && !g_boot_198f_active.load(std::memory_order_relaxed)) {
+        void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
+        if (tv_ptr) {
+            if (bink != tv_ptr) {
+                g_other_binkwait_count.fetch_add(1, std::memory_order_relaxed);
+                // CRITICAL: Pause background 1080p console-preview Bink streams while playing on the TV!
+                // Those 2 invisible 1080p streams were consuming 100% of GTA VI's shared Bink decode thread
+                // (throttling our TV Bink stream down to 2-8 FPS!). Never block the 198f boot clip.
+                if (is_readable_ptr(bink)) {
+                    uint32_t mf = static_cast<const uint32_t*>(bink)[2];
+                    if (mf != 198 && mf >= 30) {
+                        return 1; // "Wait — not ready yet" -> 0% CPU decode for invisible background clips!
+                    }
+                }
+                return g_orig_BinkWait ? g_orig_BinkWait(bink) : 0;
+            }
+            g_tv_binkwait_count.fetch_add(1, std::memory_order_relaxed);
+            boost_bink_thread_once();
+            bool use_ui = g_launcher_active.load(std::memory_order_relaxed) || !(g_frame && g_frame->vc_ready);
+            int32_t cur_seq = use_ui ? (0x40000000 + g_tv_ui_seq.load(std::memory_order_acquire))
+                                     : g_frame->write_seq;
+            // Compare against g_tv_bink_seq (NOT g_tv_last_injected_seq) so safety-net direct pushes
+            // NEVER block RAGE from running BinkDoFrame -> BinkNextFrame -> GPU texture upload!
+            int32_t last_bink_seq = g_tv_bink_seq.load(std::memory_order_relaxed);
+            return (last_bink_seq != cur_seq) ? 0 : 1;
+        }
+        // Fallback before exact TV stream is locked: use TryEnterCriticalSection so GTA VI NEVER stalls!
+        if (g_bink_lock_init && TryEnterCriticalSection(&g_bink_lock)) {
+            BinkEntry* e = find_bink(bink);
+            if (e && e->logged_inject && is_fast_path_bink(bink, e->mov_frames)) {
+                bool use_ui = g_launcher_active.load(std::memory_order_relaxed) || !(g_frame && g_frame->vc_ready);
+                int32_t cur_seq = use_ui ? (0x40000000 + g_tv_ui_seq.load(std::memory_order_acquire))
+                                         : g_frame->write_seq;
+                bool ready = (e->last_vc_seq != cur_seq);
+                LeaveCriticalSection(&g_bink_lock);
+                return ready ? 0 : 1;
             }
             LeaveCriticalSection(&g_bink_lock);
         }
     }
-    if (g_orig_BinkNextFrame) g_orig_BinkNextFrame(bink);
-    if (fb_ptr && g_bink_lock_init && is_readable_ptr(fb_ptr)) {
-        int32_t fn_after = fb_ptr->FrameNum;
-        EnterCriticalSection(&g_bink_lock);
-        if (BinkEntry* e = find_bink(bink)) {
-            e->last_fn_before = fn_before;
-            e->last_fn_after = fn_after;
-        }
-        LeaveCriticalSection(&g_bink_lock);
-    }
-}
-
-int32_t hook_BinkWait(void* bink) {
-    // 1:1 frame sync for fast-path TV Bink stream(s): advances ONLY when Launcher or Game produces a fresh frame!
-    if (bink && g_bink_lock_init && g_fast_bink_enabled.load(std::memory_order_relaxed) &&
-        is_tv_feed_active() && !g_boot_198f_active.load(std::memory_order_relaxed)) {
-        EnterCriticalSection(&g_bink_lock);
-        BinkEntry* e = find_bink(bink);
-        if (e && e->logged_inject && is_fast_path_bink(bink, e->mov_frames)) {
-            bool use_ui = g_launcher_active.load(std::memory_order_relaxed) || !(g_frame && g_frame->vc_ready);
-            int32_t cur_seq = use_ui ? (0x40000000 + g_tv_ui_seq.load(std::memory_order_acquire))
-                                     : g_frame->write_seq;
-            bool ready = (e->last_vc_seq != cur_seq);
-            LeaveCriticalSection(&g_bink_lock);
-            return ready ? 0 : 1;
-        }
-        LeaveCriticalSection(&g_bink_lock);
-    }
     return g_orig_BinkWait ? g_orig_BinkWait(bink) : 0;
 }
 
-void capture_tv_bink_if_matching(void* bink, const char* via, bool zero_vol_hint) {
+void capture_tv_bink_if_matching(void* bink, const char* via, bool allow_cross_thread_hint) {
     if (!bink || !is_tv_feed_active()) return;
     uint32_t cap_tid = g_capture_bink_tid.load(std::memory_order_relaxed);
     bool match = (cap_tid != 0 && cap_tid == GetCurrentThreadId()) ||
-                 (zero_vol_hint && g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr && g_tv_attached_handle >= 0);
+                 (allow_cross_thread_hint && g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr && g_tv_attached_handle >= 0);
     if (!match) return;
     uint32_t mov_frames = is_readable_ptr(bink) ? static_cast<const uint32_t*>(bink)[2] : 0;
-    if (mov_frames == 198) return; // never bind boot clip
+    if (mov_frames == 198 || mov_frames < 30) return; // never bind boot clip or empty stub
     void* prev = g_tv_bink_ptr.exchange(bink);
     if (prev != bink) {
+        g_tv_last_injected_seq.store(-1, std::memory_order_relaxed);
+        g_tv_bink_seq.store(-1, std::memory_order_relaxed);
+        g_last_bink_decode_ms.store(0, std::memory_order_relaxed);
+        g_tv_fb_ptr.store(nullptr, std::memory_order_release);
+        g_perf_active_streams.store(1, std::memory_order_relaxed);
+        calibrate_bink_yuv_matrix(bink);
         char msg[160];
         snprintf(msg, sizeof(msg), "vc_console: Locked exact TV Bink ptr=%p (mov=%uf) via %s — Fast Path ACTIVE",
                  bink, mov_frames, via);
@@ -1812,6 +2200,14 @@ void hook_BinkSetVolume(void* bink, uint32_t track_id, int32_t volume) {
 }
 
 int32_t hook_BinkPause(void* bink, int32_t pause) {
+    uint64_t until = g_pause_probe_until_ms.load(std::memory_order_acquire);
+    bool in_probe = (until != 0 && GetTickCount64() <= until);
+    if (in_probe && pause != 0 && bink) {
+        capture_tv_bink_if_matching(bink, "BinkPauseProbe", true);
+        g_pause_probe_until_ms.store(0, std::memory_order_release);
+        // Swallow the synthetic probe pause so the TV stream never actually pauses for even 1 frame!
+        return 0;
+    }
     capture_tv_bink_if_matching(bink, "BinkPause", false);
     return g_orig_BinkPause ? g_orig_BinkPause(bink, pause) : 0;
 }
@@ -1819,17 +2215,27 @@ int32_t hook_BinkPause(void* bink, int32_t pause) {
 void hook_BinkClose(void* bink) {
     if (bink && g_tv_bink_ptr.load(std::memory_order_relaxed) == bink) {
         g_tv_bink_ptr.store(nullptr);
+        g_tv_fb_ptr.store(nullptr, std::memory_order_release);
+        g_tv_last_injected_seq.store(-1, std::memory_order_relaxed);
+        g_tv_bink_seq.store(-1, std::memory_order_relaxed);
+        g_last_bink_decode_ms.store(0, std::memory_order_relaxed);
     }
     uint32_t closed_frames = 0;
     bool was_tracked = false;
+    bool was_injected = false;
     if (bink && g_bink_lock_init) {
         EnterCriticalSection(&g_bink_lock);
         if (BinkEntry* e = find_bink(bink)) {
             closed_frames = e->mov_frames;
             was_tracked = true;
+            was_injected = e->logged_inject;
             memset(e, 0, sizeof(*e));
         }
         LeaveCriticalSection(&g_bink_lock);
+    }
+    if (was_injected) {
+        int32_t cur = g_perf_active_streams.fetch_sub(1, std::memory_order_relaxed);
+        if (cur <= 1) g_perf_active_streams.store(0, std::memory_order_relaxed);
     }
     if (closed_frames == 198) {
         g_boot_198f_active.store(false, std::memory_order_relaxed);
@@ -1932,18 +2338,63 @@ void feed_menu_raw_mouse_packet(const RAWINPUT* raw, bool for_calib) {
     }
 }
 
+void press_vc_mouse_button(int idx) {
+    if (idx < 0 || idx >= 3) return;
+    g_wnd_mb_down[idx].store(0x80, std::memory_order_relaxed);
+    // 75ms latch guarantees >= 2 frames at 30 FPS Vice City so fast LMB/RMB taps never drop!
+    g_mb_hold_until_ms[idx].store(GetTickCount64() + 75ULL, std::memory_order_relaxed);
+    if (g_input && g_input->active) {
+        g_input->mouse_buttons[idx] = 0x80;
+    }
+}
+
+void release_vc_mouse_button(int idx) {
+    if (idx < 0 || idx >= 3) return;
+    g_wnd_mb_down[idx].store(0x00, std::memory_order_relaxed);
+    if (g_input && g_input->active &&
+        GetTickCount64() >= g_mb_hold_until_ms[idx].load(std::memory_order_relaxed)) {
+        g_input->mouse_buttons[idx] = 0x00;
+    }
+}
+
+void feed_vc_raw_mouse_packet(const RAWINPUT* raw) {
+    if (!raw || raw->header.dwType != RIM_TYPEMOUSE || !g_input || !g_input->active) return;
+    if (raw->data.mouse.lLastX != 0) {
+        InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), raw->data.mouse.lLastX);
+    }
+    if (raw->data.mouse.lLastY != 0) {
+        InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), raw->data.mouse.lLastY);
+    }
+    USHORT bf = raw->data.mouse.usButtonFlags;
+    if (bf & RI_MOUSE_LEFT_BUTTON_DOWN)   press_vc_mouse_button(0);
+    if (bf & RI_MOUSE_LEFT_BUTTON_UP)     release_vc_mouse_button(0);
+    if (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)  press_vc_mouse_button(1);
+    if (bf & RI_MOUSE_RIGHT_BUTTON_UP)    release_vc_mouse_button(1);
+    if (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) press_vc_mouse_button(2);
+    if (bf & RI_MOUSE_MIDDLE_BUTTON_UP)   release_vc_mouse_button(2);
+    if (bf & RI_MOUSE_WHEEL) {
+        InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dz),
+                               static_cast<SHORT>(raw->data.mouse.usButtonData));
+    }
+}
+
 UINT WINAPI hook_vodka_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
     if (should_block_vodka_input()) {
-        // Drain pending raw input so it doesn't replay when Vice City closes, AND route mouse packets to our F12 Menu / 3D Launcher!
+        // Drain pending raw input so it doesn't leak to GTA VI, AND route mouse packets to our menu OR active embedded game!
         if (g_orig_vodka_GetRawInputBuffer && pData && pcbSize) {
             UINT cnt = g_orig_vodka_GetRawInputBuffer(pData, pcbSize, cbSizeHeader);
             bool calib = g_calib_active.load(std::memory_order_relaxed);
             bool launcher = g_launcher_active.load(std::memory_order_relaxed);
-            if (cnt > 0 && cnt != static_cast<UINT>(-1) && (calib || launcher)) {
+            bool vc_on = g_console_active.load(std::memory_order_relaxed);
+            if (cnt > 0 && cnt != static_cast<UINT>(-1)) {
                 PRAWINPUT cur = pData;
                 for (UINT i = 0; i < cnt; ++i) {
                     if (!cur || cur->header.dwSize < sizeof(RAWINPUTHEADER)) break;
-                    feed_menu_raw_mouse_packet(cur, calib);
+                    if (calib || launcher) {
+                        feed_menu_raw_mouse_packet(cur, calib);
+                    } else if (vc_on) {
+                        feed_vc_raw_mouse_packet(cur);
+                    }
                     uintptr_t next_addr = (reinterpret_cast<uintptr_t>(cur) + cur->header.dwSize + 7u) & ~static_cast<uintptr_t>(7u);
                     cur = reinterpret_cast<PRAWINPUT>(next_addr);
                 }
@@ -1958,12 +2409,15 @@ UINT WINAPI hook_vodka_GetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVO
     if (should_block_vodka_input()) {
         bool calib = g_calib_active.load(std::memory_order_relaxed);
         bool launcher = g_launcher_active.load(std::memory_order_relaxed);
-        if (g_orig_vodka_GetRawInputData && uiCommand == RID_INPUT && (calib || launcher)) {
+        bool vc_on = g_console_active.load(std::memory_order_relaxed);
+        if (g_orig_vodka_GetRawInputData && uiCommand == RID_INPUT && (calib || launcher || vc_on)) {
             uint8_t tmp[128] = {};
             UINT tsz = sizeof(tmp);
             UINT got = g_orig_vodka_GetRawInputData(hRawInput, RID_INPUT, tmp, &tsz, sizeof(RAWINPUTHEADER));
             if (got >= sizeof(RAWINPUTHEADER) && got != static_cast<UINT>(-1)) {
-                feed_menu_raw_mouse_packet(reinterpret_cast<const RAWINPUT*>(tmp), calib);
+                const auto* raw = reinterpret_cast<const RAWINPUT*>(tmp);
+                if (calib || launcher) feed_menu_raw_mouse_packet(raw, calib);
+                else if (vc_on) feed_vc_raw_mouse_packet(raw);
             }
         }
         if (pData && pcbSize && *pcbSize > 0) memset(pData, 0, *pcbSize);
@@ -2090,16 +2544,18 @@ void install_bink_iat_hooks() {
     n += patch_iat_slot(kRvaBinkPause,                reinterpret_cast<void*>(hook_BinkPause),                reinterpret_cast<void**>(&g_orig_BinkPause)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkRegisterFrameBuffers, reinterpret_cast<void*>(hook_BinkRegisterFrameBuffers), reinterpret_cast<void**>(&g_orig_BinkRegisterFrameBuffers)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkSetVolume,            reinterpret_cast<void*>(hook_BinkSetVolume),            reinterpret_cast<void**>(&g_orig_BinkSetVolume)) ? 1 : 0;
+    n += patch_iat_slot(kRvaBinkShouldSkip,           reinterpret_cast<void*>(hook_BinkShouldSkip),           reinterpret_cast<void**>(&g_orig_BinkShouldSkip)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkDoFrame,              reinterpret_cast<void*>(hook_BinkDoFrame),              reinterpret_cast<void**>(&g_orig_BinkDoFrame)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkDoFrameAsyncMulti,    reinterpret_cast<void*>(hook_BinkDoFrameAsyncMulti),    reinterpret_cast<void**>(&g_orig_BinkDoFrameAsyncMulti)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkDoFrameAsyncWait,     reinterpret_cast<void*>(hook_BinkDoFrameAsyncWait),     reinterpret_cast<void**>(&g_orig_BinkDoFrameAsyncWait)) ? 1 : 0;
+    n += patch_iat_slot(kRvaBinkGoto,                 reinterpret_cast<void*>(hook_BinkGoto),                 reinterpret_cast<void**>(&g_orig_BinkGoto)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkNextFrame,            reinterpret_cast<void*>(hook_BinkNextFrame),            reinterpret_cast<void**>(&g_orig_BinkNextFrame)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkWait,                 reinterpret_cast<void*>(hook_BinkWait),                 reinterpret_cast<void**>(&g_orig_BinkWait)) ? 1 : 0;
     n += patch_iat_slot(kRvaBinkClose,                reinterpret_cast<void*>(hook_BinkClose),                reinterpret_cast<void**>(&g_orig_BinkClose)) ? 1 : 0;
     g_bink_hooks_count = n;
     g_bink_hooks_installed = (n > 0);
     char msg[128];
-    snprintf(msg, sizeof(msg), "vc_console: Installed %d/10 Bink2Scarlett IAT hooks (base=0x%llx)", n,
+    snprintf(msg, sizeof(msg), "vc_console: Installed %d/12 Bink2Scarlett IAT hooks (base=0x%llx)", n,
              static_cast<unsigned long long>(g_game_base));
     log_info(msg);
 }
@@ -2110,9 +2566,11 @@ void remove_bink_iat_hooks() {
     restore_iat_slot(kRvaBinkPause,                reinterpret_cast<void*>(g_orig_BinkPause));
     restore_iat_slot(kRvaBinkRegisterFrameBuffers, reinterpret_cast<void*>(g_orig_BinkRegisterFrameBuffers));
     restore_iat_slot(kRvaBinkSetVolume,            reinterpret_cast<void*>(g_orig_BinkSetVolume));
+    restore_iat_slot(kRvaBinkShouldSkip,           reinterpret_cast<void*>(g_orig_BinkShouldSkip));
     restore_iat_slot(kRvaBinkDoFrame,              reinterpret_cast<void*>(g_orig_BinkDoFrame));
     restore_iat_slot(kRvaBinkDoFrameAsyncMulti,    reinterpret_cast<void*>(g_orig_BinkDoFrameAsyncMulti));
     restore_iat_slot(kRvaBinkDoFrameAsyncWait,     reinterpret_cast<void*>(g_orig_BinkDoFrameAsyncWait));
+    restore_iat_slot(kRvaBinkGoto,                 reinterpret_cast<void*>(g_orig_BinkGoto));
     restore_iat_slot(kRvaBinkNextFrame,            reinterpret_cast<void*>(g_orig_BinkNextFrame));
     restore_iat_slot(kRvaBinkWait,                 reinterpret_cast<void*>(g_orig_BinkWait));
     restore_iat_slot(kRvaBinkClose,                reinterpret_cast<void*>(g_orig_BinkClose));
@@ -2303,6 +2761,22 @@ void handle_menu_raw_mouse(HWND, LPARAM lp, bool for_calib) {
     feed_menu_raw_mouse_packet(reinterpret_cast<const RAWINPUT*>(buf), for_calib);
 }
 
+uint8_t vk_to_dik(int vk);
+
+inline uint32_t resolve_specific_vk(uint32_t vk, LPARAM lp) {
+    if (vk == VK_SHIFT) {
+        UINT sc = static_cast<UINT>((lp >> 16) & 0xFF);
+        return (sc == 0x36) ? VK_RSHIFT : VK_LSHIFT;
+    }
+    if (vk == VK_CONTROL) {
+        return (lp & (1 << 24)) ? VK_RCONTROL : VK_LCONTROL;
+    }
+    if (vk == VK_MENU) {
+        return (lp & (1 << 24)) ? VK_RMENU : VK_LMENU;
+    }
+    return vk;
+}
+
 LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     bool vc_on = g_console_active.load();
     bool calib = g_calib_active.load();
@@ -2328,19 +2802,54 @@ LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // Always capture mod hotkeys cleanly when subclassed (debounced 300ms, customizable VK binds)
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         uint32_t vk = static_cast<uint32_t>(wp);
-        if (vk < 256) {
-            g_wnd_vk_down[vk].store(1, std::memory_order_relaxed);
-            g_vk_hold_until_ms[vk].store(GetTickCount64() + 65ULL, std::memory_order_relaxed);
-        }
+        uint32_t spec_vk = resolve_specific_vk(vk, lp);
         bool first_press = ((lp & (1 << 30)) == 0);
         int slot = find_hotkey_slot(vk);
         if (slot >= 0) {
             if (first_press) trigger_hotkey_slot(slot);
             return 0;
         }
+        if (vk < 256) {
+            uint64_t hold_until = GetTickCount64() + 18ULL;
+            g_wnd_vk_down[vk].store(1, std::memory_order_relaxed);
+            g_vk_hold_until_ms[vk].store(hold_until, std::memory_order_relaxed);
+            if (spec_vk < 256 && spec_vk != vk) {
+                g_wnd_vk_down[spec_vk].store(1, std::memory_order_relaxed);
+                g_vk_hold_until_ms[spec_vk].store(hold_until, std::memory_order_relaxed);
+            }
+            // ZERO-LATENCY SHM PUSH: forward keyboard presses to gta-vc.exe immediately (0 ms)
+            // instead of waiting 33-50 ms for the next GTA VI script tick!
+            if (vc_on && !calib && !launcher && g_input && g_input->active) {
+                g_input->vk_keys[vk] = 0x80;
+                if (spec_vk < 256) g_input->vk_keys[spec_vk] = 0x80;
+                uint8_t sc = vk_to_dik(static_cast<int>(spec_vk));
+                if (sc != 0) g_input->dik_keys[sc] = 0x80;
+                InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_input->seq));
+            }
+        }
     } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
         uint32_t vk = static_cast<uint32_t>(wp);
-        if (vk < 256) g_wnd_vk_down[vk].store(0, std::memory_order_relaxed);
+        uint32_t spec_vk = resolve_specific_vk(vk, lp);
+        if (vk < 256) {
+            g_wnd_vk_down[vk].store(0, std::memory_order_relaxed);
+            if (spec_vk < 256 && spec_vk != vk) {
+                g_wnd_vk_down[spec_vk].store(0, std::memory_order_relaxed);
+            }
+            // Instant release in SHM once minimum 18ms tap latch has elapsed (eliminates 65-100ms sticky steering!)
+            if (vc_on && !calib && !launcher && g_input && g_input->active && find_hotkey_slot(vk) < 0) {
+                uint64_t now_ms = GetTickCount64();
+                if (spec_vk < 256 && now_ms >= g_vk_hold_until_ms[spec_vk].load(std::memory_order_relaxed)) {
+                    g_input->vk_keys[spec_vk] = 0x00;
+                    if (spec_vk == vk) g_input->vk_keys[vk] = 0x00;
+                    else if (vk == VK_SHIFT   && !g_wnd_vk_down[VK_LSHIFT].load(std::memory_order_relaxed)   && !g_wnd_vk_down[VK_RSHIFT].load(std::memory_order_relaxed))   g_input->vk_keys[VK_SHIFT] = 0x00;
+                    else if (vk == VK_CONTROL && !g_wnd_vk_down[VK_LCONTROL].load(std::memory_order_relaxed) && !g_wnd_vk_down[VK_RCONTROL].load(std::memory_order_relaxed)) g_input->vk_keys[VK_CONTROL] = 0x00;
+                    else if (vk == VK_MENU    && !g_wnd_vk_down[VK_LMENU].load(std::memory_order_relaxed)    && !g_wnd_vk_down[VK_RMENU].load(std::memory_order_relaxed))    g_input->vk_keys[VK_MENU] = 0x00;
+                    uint8_t sc = vk_to_dik(static_cast<int>(spec_vk));
+                    if (sc != 0) g_input->dik_keys[sc] = 0x00;
+                    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_input->seq));
+                }
+            }
+        }
     } else if (msg == WM_KILLFOCUS) {
         clear_wnd_vk_down();
     }
@@ -2445,20 +2954,6 @@ LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (g_input) {
-            auto press_mb = [&](int idx) {
-                g_wnd_mb_down[idx].store(0x80, std::memory_order_relaxed);
-                g_mb_hold_until_ms[idx].store(GetTickCount64() + 70ULL, std::memory_order_relaxed);
-                // Immediate write into SHM so 30-60 FPS gta-vc.exe never misses clicks during 20 FPS GTA VI ticks!
-                if (g_input->active) {
-                    g_input->mouse_buttons[idx] = 0x80;
-                }
-            };
-            auto release_mb = [&](int idx) {
-                g_wnd_mb_down[idx].store(0x00, std::memory_order_relaxed);
-                if (GetTickCount64() >= g_mb_hold_until_ms[idx].load(std::memory_order_relaxed)) {
-                    g_input->mouse_buttons[idx] = 0x00;
-                }
-            };
             switch (msg) {
                 case WM_INPUT: {
                     UINT sz = 0;
@@ -2466,21 +2961,7 @@ LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (sz > 0 && sz <= 128) {
                         uint8_t buf[128] = {};
                         if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
-                            auto* raw = reinterpret_cast<RAWINPUT*>(buf);
-                            if (raw->header.dwType == RIM_TYPEMOUSE) {
-                                InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), raw->data.mouse.lLastX);
-                                InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), raw->data.mouse.lLastY);
-                                USHORT bf = raw->data.mouse.usButtonFlags;
-                                if (bf & RI_MOUSE_LEFT_BUTTON_DOWN)   press_mb(0);
-                                if (bf & RI_MOUSE_LEFT_BUTTON_UP)     release_mb(0);
-                                if (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)  press_mb(1);
-                                if (bf & RI_MOUSE_RIGHT_BUTTON_UP)    release_mb(1);
-                                if (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) press_mb(2);
-                                if (bf & RI_MOUSE_MIDDLE_BUTTON_UP)   release_mb(2);
-                                if (bf & RI_MOUSE_WHEEL) {
-                                    InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dz), static_cast<SHORT>(raw->data.mouse.usButtonData));
-                                }
-                            }
+                            feed_vc_raw_mouse_packet(reinterpret_cast<const RAWINPUT*>(buf));
                         }
                     }
                     return 0;
@@ -2538,12 +3019,12 @@ LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_input->cursor_y = my;
                     return 0;
                 }
-                case WM_LBUTTONDOWN: press_mb(0);   return 0;
-                case WM_LBUTTONUP:   release_mb(0); return 0;
-                case WM_RBUTTONDOWN: press_mb(1);   return 0;
-                case WM_RBUTTONUP:   release_mb(1); return 0;
-                case WM_MBUTTONDOWN: press_mb(2);   return 0;
-                case WM_MBUTTONUP:   release_mb(2); return 0;
+                case WM_LBUTTONDOWN: press_vc_mouse_button(0);   return 0;
+                case WM_LBUTTONUP:   release_vc_mouse_button(0); return 0;
+                case WM_RBUTTONDOWN: press_vc_mouse_button(1);   return 0;
+                case WM_RBUTTONUP:   release_vc_mouse_button(1); return 0;
+                case WM_MBUTTONDOWN: press_vc_mouse_button(2);   return 0;
+                case WM_MBUTTONUP:   release_vc_mouse_button(2); return 0;
                 case WM_MOUSEWHEEL:
                     InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dz), GET_WHEEL_DELTA_WPARAM(wp));
                     return 0;
@@ -2759,7 +3240,7 @@ DWORD WINAPI spawn_vc_thread(LPVOID) {
         nullptr,
         nullptr,
         FALSE,
-        CREATE_UNICODE_ENVIRONMENT,
+        CREATE_UNICODE_ENVIRONMENT | HIGH_PRIORITY_CLASS,
         env.data(),
         workdir.c_str(),
         &si,
@@ -2842,7 +3323,499 @@ BOOL CALLBACK enum_child_app_wnd_cb(HWND hwnd, LPARAM lp) {
     return TRUE;
 }
 
+// Fast pure-SSE2 BGRA -> RGBA (alpha=0xFF) row copy for Window Capture (WGC + PrintWindow).
+static void bgra_to_rgba_sse2_copy(uint8_t* dst_rgba, const uint8_t* src_bgra,
+                                   uint32_t width, uint32_t height, uint32_t src_pitch) {
+    const __m128i mask_r = _mm_set1_epi32(0x00FF0000);
+    const __m128i mask_g = _mm_set1_epi32(0x0000FF00);
+    const __m128i mask_b = _mm_set1_epi32(0x000000FF);
+    const __m128i mask_a = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    const uint32_t vec_end = width & ~3u;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint32_t* s = reinterpret_cast<const uint32_t*>(src_bgra + static_cast<size_t>(y) * src_pitch);
+        uint32_t* d = reinterpret_cast<uint32_t*>(dst_rgba + static_cast<size_t>(y) * width * 4u);
+        uint32_t x = 0;
+        for (; x < vec_end; x += 4u) {
+            __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + x));
+            __m128i r = _mm_srli_epi32(_mm_and_si128(p, mask_r), 16);
+            __m128i g = _mm_and_si128(p, mask_g);
+            __m128i b = _mm_slli_epi32(_mm_and_si128(p, mask_b), 16);
+            __m128i out = _mm_or_si128(_mm_or_si128(r, g), _mm_or_si128(b, mask_a));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + x), out);
+        }
+        for (; x < width; ++x) {
+            uint32_t p = s[x];
+            d[x] = ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | 0xFF000000u;
+        }
+    }
+}
+
+// --- Self-contained Windows.Graphics.Capture (WGC) + D3D11 3-slot non-blocking staging ---
+// Dynamically loads d3d11.dll and combase.dll with explicit GUIDs so no extra link libs are needed.
+namespace wgc {
+
+struct SizeInt32 {
+    int32_t Width;
+    int32_t Height;
+};
+
+using HSTRING_HANDLE = void*;
+
+struct IInspectableAbi : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetIids(ULONG* iidCount, IID** iids) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING_HANDLE* className) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTrustLevel(int32_t* trustLevel) = 0;
+};
+
+struct IClosableAbi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+};
+
+struct IGraphicsCaptureItemInteropAbi : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateForWindow(HWND window, REFIID riid, void** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateForMonitor(HMONITOR monitor, REFIID riid, void** result) = 0;
+};
+
+struct IGraphicsCaptureItemAbi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE get_DisplayName(HSTRING_HANDLE* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Size(SizeInt32* value) = 0;
+};
+
+struct IDirect3D11CaptureFrameAbi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE get_Surface(IInspectableAbi** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_SystemRelativeTime(int64_t* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ContentSize(SizeInt32* value) = 0;
+};
+
+struct IDirect3D11CaptureFramePoolAbi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE Recreate(IInspectableAbi* device, int32_t pixelFormat,
+                                               int32_t numberOfBuffers, SizeInt32 size) = 0;
+    virtual HRESULT STDMETHODCALLTYPE TryGetNextFrame(IDirect3D11CaptureFrameAbi** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE add_FrameArrived(void* handler, int64_t* token) = 0;
+    virtual HRESULT STDMETHODCALLTYPE remove_FrameArrived(int64_t token) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateCaptureSession(IGraphicsCaptureItemAbi* item,
+                                                           IInspectableAbi** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_DispatcherQueue(IInspectableAbi** value) = 0;
+};
+
+struct IDirect3D11CaptureFramePoolStatics2Abi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE CreateFreeThreaded(IInspectableAbi* device, int32_t pixelFormat,
+                                                         int32_t numberOfBuffers, SizeInt32 size,
+                                                         IDirect3D11CaptureFramePoolAbi** result) = 0;
+};
+
+struct IGraphicsCaptureSessionAbi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE StartCapture() = 0;
+};
+
+struct IGraphicsCaptureSession2Abi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE get_IsCursorCaptureEnabled(uint8_t* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_IsCursorCaptureEnabled(uint8_t value) = 0;
+};
+
+struct IGraphicsCaptureSession3Abi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE get_IsBorderRequired(uint8_t* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_IsBorderRequired(uint8_t value) = 0;
+};
+
+struct IGraphicsCaptureSession5Abi : public IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(int64_t* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(int64_t value) = 0;
+};
+
+struct IDirect3DDxgiInterfaceAccessAbi : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetInterface(REFIID iid, void** p) = 0;
+};
+
+static constexpr GUID kIidIDXGIDevice = {
+    0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}
+};
+static constexpr GUID kIidID3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}
+};
+static constexpr GUID kIidIClosable = {
+    0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}
+};
+static constexpr GUID kIidIGraphicsCaptureItemInterop = {
+    0x3628e81b, 0x3cac, 0x4c60, {0xb7, 0xf4, 0x23, 0xce, 0x0e, 0x0c, 0x33, 0x56}
+};
+static constexpr GUID kIidIGraphicsCaptureItem = {
+    0x79c3f95b, 0x31f7, 0x4ec2, {0xa4, 0x64, 0x63, 0x2e, 0xf5, 0xd3, 0x07, 0x60}
+};
+static constexpr GUID kIidIDirect3D11CaptureFramePoolStatics2 = {
+    0x589b103f, 0x6bbc, 0x5df5, {0xa9, 0x91, 0x02, 0xe2, 0x8b, 0x3b, 0x66, 0xd5}
+};
+static constexpr GUID kIidIGraphicsCaptureSession = {
+    0x814e42a9, 0xf70f, 0x4ad7, {0x93, 0x9b, 0xfd, 0xdc, 0xc6, 0xeb, 0x88, 0x0d}
+};
+static constexpr GUID kIidIGraphicsCaptureSession2 = {
+    0x2c39ae40, 0x7d2e, 0x5044, {0x80, 0x4e, 0x8b, 0x67, 0x99, 0xd4, 0xcf, 0x9e}
+};
+static constexpr GUID kIidIGraphicsCaptureSession3 = {
+    0xf2cdd966, 0x22ae, 0x5ea1, {0x95, 0x96, 0x3a, 0x28, 0x93, 0x44, 0xc3, 0xbe}
+};
+static constexpr GUID kIidIGraphicsCaptureSession5 = {
+    0x67c0ea62, 0x1f85, 0x5061, {0x92, 0x5a, 0x23, 0x9b, 0xe0, 0xac, 0x09, 0xcb}
+};
+static constexpr GUID kIidIDirect3DDxgiInterfaceAccess = {
+    0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}
+};
+
+using FnD3D11CreateDevice = HRESULT(WINAPI*)(
+    IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+    ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+using FnCreateDirect3D11DeviceFromDXGIDevice = HRESULT(WINAPI*)(IDXGIDevice*, IInspectableAbi**);
+using FnRoInitialize = HRESULT(WINAPI*)(int32_t);
+using FnRoUninitialize = void(WINAPI*)();
+using FnRoGetActivationFactory = HRESULT(WINAPI*)(HSTRING_HANDLE, REFIID, void**);
+using FnWindowsCreateString = HRESULT(WINAPI*)(const wchar_t*, UINT32, HSTRING_HANDLE*);
+using FnWindowsDeleteString = HRESULT(WINAPI*)(HSTRING_HANDLE);
+
+static constexpr int kStagingSlots = 3;
+static constexpr int32_t kPixelFormatBgra8 = 87; // DirectXPixelFormat::B8G8R8A8UIntNormalized
+
+class WindowCapturer {
+public:
+    ~WindowCapturer() { shutdown(); }
+
+    bool init(HWND hwnd) {
+        shutdown();
+        if (!hwnd || !IsWindow(hwnd)) return false;
+
+        d3d11_mod_ = LoadLibraryW(L"d3d11.dll");
+        combase_mod_ = LoadLibraryW(L"combase.dll");
+        if (!d3d11_mod_ || !combase_mod_) return false;
+
+        auto pD3D11CreateDevice = reinterpret_cast<FnD3D11CreateDevice>(
+            GetProcAddress(d3d11_mod_, "D3D11CreateDevice"));
+        auto pCreateD3DWinRT = reinterpret_cast<FnCreateDirect3D11DeviceFromDXGIDevice>(
+            GetProcAddress(d3d11_mod_, "CreateDirect3D11DeviceFromDXGIDevice"));
+        auto pRoInit = reinterpret_cast<FnRoInitialize>(
+            GetProcAddress(combase_mod_, "RoInitialize"));
+        ro_uninit_ = reinterpret_cast<FnRoUninitialize>(
+            GetProcAddress(combase_mod_, "RoUninitialize"));
+        auto pRoGetFactory = reinterpret_cast<FnRoGetActivationFactory>(
+            GetProcAddress(combase_mod_, "RoGetActivationFactory"));
+        auto pWinCreateStr = reinterpret_cast<FnWindowsCreateString>(
+            GetProcAddress(combase_mod_, "WindowsCreateString"));
+        auto pWinDeleteStr = reinterpret_cast<FnWindowsDeleteString>(
+            GetProcAddress(combase_mod_, "WindowsDeleteString"));
+
+        if (!pD3D11CreateDevice || !pCreateD3DWinRT || !pRoInit || !pRoGetFactory ||
+            !pWinCreateStr || !pWinDeleteStr) {
+            return false;
+        }
+
+        HRESULT hr = pRoInit(1 /*RO_INIT_MULTITHREADED*/);
+        if (SUCCEEDED(hr)) {
+            ro_inited_ = true;
+        } else if (hr != RPC_E_CHANGED_MODE) {
+            return false;
+        }
+
+        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        hr = pD3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                levels, 2, D3D11_SDK_VERSION,
+                                &device_, nullptr, &ctx_);
+        if (FAILED(hr) || !device_ || !ctx_) {
+            shutdown();
+            return false;
+        }
+
+        IDXGIDevice* dxgi_dev = nullptr;
+        hr = device_->QueryInterface(kIidIDXGIDevice, reinterpret_cast<void**>(&dxgi_dev));
+        if (FAILED(hr) || !dxgi_dev) {
+            shutdown();
+            return false;
+        }
+        // Keep WGC GPU capture responsive even while GTA VI saturates the GPU.
+        dxgi_dev->SetGPUThreadPriority(7);
+
+        hr = pCreateD3DWinRT(dxgi_dev, &winrt_device_);
+        dxgi_dev->Release();
+        if (FAILED(hr) || !winrt_device_) {
+            shutdown();
+            return false;
+        }
+
+        // Create GraphicsCaptureItem for target HWND
+        const wchar_t kItemClass[] = L"Windows.Graphics.Capture.GraphicsCaptureItem";
+        HSTRING_HANDLE hItemClass = nullptr;
+        hr = pWinCreateStr(kItemClass, static_cast<UINT32>(wcslen(kItemClass)), &hItemClass);
+        if (FAILED(hr)) { shutdown(); return false; }
+
+        IGraphicsCaptureItemInteropAbi* interop = nullptr;
+        hr = pRoGetFactory(hItemClass, kIidIGraphicsCaptureItemInterop, reinterpret_cast<void**>(&interop));
+        pWinDeleteStr(hItemClass);
+        if (FAILED(hr) || !interop) { shutdown(); return false; }
+
+        hr = interop->CreateForWindow(hwnd, kIidIGraphicsCaptureItem, reinterpret_cast<void**>(&item_));
+        interop->Release();
+        if (FAILED(hr) || !item_) { shutdown(); return false; }
+
+        SizeInt32 sz{ 0, 0 };
+        hr = item_->get_Size(&sz);
+        if (FAILED(hr) || sz.Width < 16 || sz.Height < 16) {
+            shutdown();
+            return false;
+        }
+        pool_size_ = sz;
+
+        // Create free-threaded 3-buffer frame pool
+        const wchar_t kPoolClass[] = L"Windows.Graphics.Capture.Direct3D11CaptureFramePool";
+        HSTRING_HANDLE hPoolClass = nullptr;
+        hr = pWinCreateStr(kPoolClass, static_cast<UINT32>(wcslen(kPoolClass)), &hPoolClass);
+        if (FAILED(hr)) { shutdown(); return false; }
+
+        IDirect3D11CaptureFramePoolStatics2Abi* pool_statics = nullptr;
+        hr = pRoGetFactory(hPoolClass, kIidIDirect3D11CaptureFramePoolStatics2,
+                           reinterpret_cast<void**>(&pool_statics));
+        pWinDeleteStr(hPoolClass);
+        if (FAILED(hr) || !pool_statics) { shutdown(); return false; }
+
+        hr = pool_statics->CreateFreeThreaded(winrt_device_, kPixelFormatBgra8,
+                                              kStagingSlots, pool_size_, &pool_);
+        pool_statics->Release();
+        if (FAILED(hr) || !pool_) { shutdown(); return false; }
+
+        IInspectableAbi* sess_unk = nullptr;
+        hr = pool_->CreateCaptureSession(item_, &sess_unk);
+        if (FAILED(hr) || !sess_unk) { shutdown(); return false; }
+
+        hr = sess_unk->QueryInterface(kIidIGraphicsCaptureSession, reinterpret_cast<void**>(&session_));
+        if (SUCCEEDED(hr) && session_) {
+            IGraphicsCaptureSession2Abi* s2 = nullptr;
+            if (SUCCEEDED(sess_unk->QueryInterface(kIidIGraphicsCaptureSession2,
+                                                   reinterpret_cast<void**>(&s2))) && s2) {
+                s2->put_IsCursorCaptureEnabled(0);
+                s2->Release();
+            }
+            IGraphicsCaptureSession3Abi* s3 = nullptr;
+            if (SUCCEEDED(sess_unk->QueryInterface(kIidIGraphicsCaptureSession3,
+                                                   reinterpret_cast<void**>(&s3))) && s3) {
+                s3->put_IsBorderRequired(0);
+                s3->Release();
+            }
+            IGraphicsCaptureSession5Abi* s5 = nullptr;
+            if (SUCCEEDED(sess_unk->QueryInterface(kIidIGraphicsCaptureSession5,
+                                                   reinterpret_cast<void**>(&s5))) && s5) {
+                s5->put_MinUpdateInterval(10000LL); // 1 ms in 100 ns ticks (Win11 24H2+)
+                s5->Release();
+            }
+        }
+        sess_unk->Release();
+        if (FAILED(hr) || !session_) { shutdown(); return false; }
+
+        hr = session_->StartCapture();
+        if (FAILED(hr)) { shutdown(); return false; }
+
+        active_ = true;
+        return true;
+    }
+
+    // Polls WGC for newest frame, copies into 3-slot staging ring, and reads newest ready slot
+    // via D3D11_MAP_FLAG_DO_NOT_WAIT directly into shared memory. Returns true if a new frame was published.
+    bool poll_to_shm(VcFrameShm* shm) {
+        if (!active_ || !pool_ || !ctx_ || !device_ || !shm) return false;
+
+        // Drain queued WGC frames and retain only the freshest frame for minimal latency.
+        IDirect3D11CaptureFrameAbi* latest = nullptr;
+        for (int tries = 0; tries < 8; ++tries) {
+            IDirect3D11CaptureFrameAbi* next = nullptr;
+            HRESULT hr = pool_->TryGetNextFrame(&next);
+            if (FAILED(hr) || !next) break;
+            if (latest) latest->Release();
+            latest = next;
+        }
+
+        if (latest) {
+            SizeInt32 content_sz{ 0, 0 };
+            latest->get_ContentSize(&content_sz);
+
+            IInspectableAbi* surface = nullptr;
+            if (SUCCEEDED(latest->get_Surface(&surface)) && surface) {
+                IDirect3DDxgiInterfaceAccessAbi* access = nullptr;
+                if (SUCCEEDED(surface->QueryInterface(kIidIDirect3DDxgiInterfaceAccess,
+                                                      reinterpret_cast<void**>(&access))) && access) {
+                    ID3D11Texture2D* src_tex = nullptr;
+                    if (SUCCEEDED(access->GetInterface(kIidID3D11Texture2D,
+                                                       reinterpret_cast<void**>(&src_tex))) && src_tex) {
+                        D3D11_TEXTURE2D_DESC desc{};
+                        src_tex->GetDesc(&desc);
+                        if (desc.Width >= 16 && desc.Height >= 16) {
+                            if (ensure_staging(desc.Width, desc.Height, desc.Format)) {
+                                int slot = write_idx_;
+                                ctx_->CopyResource(staging_[slot], src_tex);
+                                ctx_->Flush();
+                                pending_[slot] = true;
+                                pending_w_[slot] = (content_sz.Width > 0 && static_cast<uint32_t>(content_sz.Width) <= desc.Width)
+                                    ? static_cast<uint32_t>(content_sz.Width) : desc.Width;
+                                pending_h_[slot] = (content_sz.Height > 0 && static_cast<uint32_t>(content_sz.Height) <= desc.Height)
+                                    ? static_cast<uint32_t>(content_sz.Height) : desc.Height;
+                                write_idx_ = (write_idx_ + 1) % kStagingSlots;
+                            }
+                        }
+                        src_tex->Release();
+                    }
+                    access->Release();
+                }
+                surface->Release();
+            }
+            latest->Release();
+
+            if (content_sz.Width >= 16 && content_sz.Height >= 16 &&
+                (content_sz.Width != pool_size_.Width || content_sz.Height != pool_size_.Height)) {
+                pool_->Recreate(winrt_device_, kPixelFormatBgra8, kStagingSlots, content_sz);
+                pool_size_ = content_sz;
+            }
+        }
+
+        // Read newest completed staging slot without stalling the capture thread.
+        for (int age = 0; age < kStagingSlots; ++age) {
+            int idx = (write_idx_ + kStagingSlots - 1 - age) % kStagingSlots;
+            if (!pending_[idx] || !staging_[idx]) continue;
+
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            HRESULT hr = ctx_->Map(staging_[idx], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) continue;
+            if (FAILED(hr) || !mapped.pData) {
+                pending_[idx] = false;
+                continue;
+            }
+
+            uint32_t w = pending_w_[idx];
+            uint32_t h = pending_h_[idx];
+            if (w > VC_IPC_MAX_W) w = VC_IPC_MAX_W;
+            if (h > VC_IPC_MAX_H) h = VC_IPC_MAX_H;
+            if (w >= 16 && h >= 16) {
+                int32_t next_slot = (shm->active_slot ^ 1) & 1;
+                bgra_to_rgba_sse2_copy(shm->pixels[next_slot],
+                                       static_cast<const uint8_t*>(mapped.pData),
+                                       w, h, mapped.RowPitch);
+                shm->slot_w[next_slot] = w;
+                shm->slot_h[next_slot] = h;
+                shm->active_slot = next_slot;
+                shm->capture_method = 5u; // WGC D3D11 async staging
+                shm->vc_ready = 1;
+                InterlockedIncrement(reinterpret_cast<volatile LONG*>(&shm->write_seq));
+            }
+            ctx_->Unmap(staging_[idx], 0);
+
+            // Discard this slot and any older pending slots so we never go backward.
+            for (int older = age; older < kStagingSlots; ++older) {
+                int oidx = (write_idx_ + kStagingSlots - 1 - older) % kStagingSlots;
+                pending_[oidx] = false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool is_active() const { return active_; }
+
+    void shutdown() {
+        active_ = false;
+        release_staging();
+        if (session_) {
+            IClosableAbi* cl = nullptr;
+            if (SUCCEEDED(session_->QueryInterface(kIidIClosable, reinterpret_cast<void**>(&cl))) && cl) {
+                cl->Close();
+                cl->Release();
+            }
+            session_->Release();
+            session_ = nullptr;
+        }
+        if (pool_) {
+            IClosableAbi* cl = nullptr;
+            if (SUCCEEDED(pool_->QueryInterface(kIidIClosable, reinterpret_cast<void**>(&cl))) && cl) {
+                cl->Close();
+                cl->Release();
+            }
+            pool_->Release();
+            pool_ = nullptr;
+        }
+        if (item_) { item_->Release(); item_ = nullptr; }
+        if (winrt_device_) { winrt_device_->Release(); winrt_device_ = nullptr; }
+        if (ctx_) { ctx_->Release(); ctx_ = nullptr; }
+        if (device_) { device_->Release(); device_ = nullptr; }
+        if (ro_inited_ && ro_uninit_) {
+            ro_uninit_();
+            ro_inited_ = false;
+        }
+        if (combase_mod_) { FreeLibrary(combase_mod_); combase_mod_ = nullptr; }
+        if (d3d11_mod_) { FreeLibrary(d3d11_mod_); d3d11_mod_ = nullptr; }
+    }
+
+private:
+    bool ensure_staging(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+        if (staging_[0] && stg_w_ == w && stg_h_ == h && stg_fmt_ == fmt) return true;
+        release_staging();
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = w;
+        sd.Height = h;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = fmt;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < kStagingSlots; ++i) {
+            if (FAILED(device_->CreateTexture2D(&sd, nullptr, &staging_[i])) || !staging_[i]) {
+                release_staging();
+                return false;
+            }
+            pending_[i] = false;
+        }
+        stg_w_ = w;
+        stg_h_ = h;
+        stg_fmt_ = fmt;
+        write_idx_ = 0;
+        return true;
+    }
+
+    void release_staging() {
+        for (int i = 0; i < kStagingSlots; ++i) {
+            if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; }
+            pending_[i] = false;
+            pending_w_[i] = 0;
+            pending_h_[i] = 0;
+        }
+        stg_w_ = 0;
+        stg_h_ = 0;
+        stg_fmt_ = DXGI_FORMAT_UNKNOWN;
+        write_idx_ = 0;
+    }
+
+    HMODULE d3d11_mod_ = nullptr;
+    HMODULE combase_mod_ = nullptr;
+    FnRoUninitialize ro_uninit_ = nullptr;
+    bool ro_inited_ = false;
+    bool active_ = false;
+
+    ID3D11Device* device_ = nullptr;
+    ID3D11DeviceContext* ctx_ = nullptr;
+    IInspectableAbi* winrt_device_ = nullptr;
+    IGraphicsCaptureItemAbi* item_ = nullptr;
+    IDirect3D11CaptureFramePoolAbi* pool_ = nullptr;
+    IGraphicsCaptureSessionAbi* session_ = nullptr;
+    SizeInt32 pool_size_{ 0, 0 };
+
+    ID3D11Texture2D* staging_[kStagingSlots] = {};
+    bool pending_[kStagingSlots] = {};
+    uint32_t pending_w_[kStagingSlots] = {};
+    uint32_t pending_h_[kStagingSlots] = {};
+    uint32_t stg_w_ = 0;
+    uint32_t stg_h_ = 0;
+    DXGI_FORMAT stg_fmt_ = DXGI_FORMAT_UNKNOWN;
+    int write_idx_ = 0;
+};
+
+} // namespace wgc
+
 DWORD WINAPI win_capture_thread(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
     // Wait up to 1.2s to let DX8/DX11 proxy DLLs take over natively; if they do, exit with zero overhead!
     for (int i = 0; i < 12; ++i) {
         if (g_wincap_stop.load(std::memory_order_relaxed) || !g_console_active.load(std::memory_order_relaxed)) return 0;
@@ -2871,7 +3844,16 @@ DWORD WINAPI win_capture_thread(LPVOID) {
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     g_wincap_hwnd.store(target, std::memory_order_relaxed);
     g_wincap_active.store(true, std::memory_order_relaxed);
-    log_info("vc_console: Window Capture (PW_RENDERFULLCONTENT) ACTIVE for browser/desktop app!");
+
+    // Prefer GPU-accelerated Windows.Graphics.Capture (D3D11 3-slot DO_NOT_WAIT staging + SSE2).
+    // Automatically fall back to SSE2-accelerated PrintWindow if WGC cannot attach on this system/window.
+    wgc::WindowCapturer wgc_cap;
+    const bool use_wgc = wgc_cap.init(target);
+    if (use_wgc) {
+        log_info("vc_console: Window Capture (WGC D3D11 3-slot async + SSE2) ACTIVE for browser/desktop app!");
+    } else {
+        log_info("vc_console: Window Capture (PrintWindow + SSE2 fallback) ACTIVE for browser/desktop app!");
+    }
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -2882,10 +3864,16 @@ DWORD WINAPI win_capture_thread(LPVOID) {
     bmi.bmiHeader.biCompression = BI_RGB;
 
     void* bits = nullptr;
-    HDC screen_dc = GetDC(nullptr);
-    HDC mem_dc = CreateCompatibleDC(screen_dc);
-    HBITMAP bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ old_bmp = (bmp && mem_dc) ? SelectObject(mem_dc, bmp) : nullptr;
+    HDC screen_dc = nullptr;
+    HDC mem_dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old_bmp = nullptr;
+    if (!use_wgc) {
+        screen_dc = GetDC(nullptr);
+        mem_dc = CreateCompatibleDC(screen_dc);
+        bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        old_bmp = (bmp && mem_dc) ? SelectObject(mem_dc, bmp) : nullptr;
+    }
 
     uint8_t prev_vk[256] = {};
     uint8_t prev_mb[3] = {};
@@ -2897,8 +3885,10 @@ DWORD WINAPI win_capture_thread(LPVOID) {
            g_console_active.load(std::memory_order_relaxed) &&
            IsWindow(target)) {
         // If a native DX8/DX11 proxy took over, stop Window Capture immediately so we never overwrite real frames!
-        if (g_frame && g_frame->capture_method != 0 && g_frame->capture_method != 4u) break;
-        if (g_frame && bits && mem_dc) {
+        if (g_frame && g_frame->capture_method != 0 &&
+            g_frame->capture_method != 4u && g_frame->capture_method != 5u) break;
+
+        if (g_frame) {
             if (IsIconic(target)) ShowWindow(target, SW_SHOWNOACTIVATE);
             RECT wr{};
             GetWindowRect(target, &wr);
@@ -2906,40 +3896,49 @@ DWORD WINAPI win_capture_thread(LPVOID) {
                 SetWindowPos(target, HWND_BOTTOM, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH),
                              SWP_NOACTIVATE | SWP_NOMOVE);
             }
-            BOOL ok = PrintWindow(target, mem_dc, 2u /*PW_RENDERFULLCONTENT*/);
-            if (!ok) ok = PrintWindow(target, mem_dc, 0u);
-            if (!ok) {
-                HDC wdc = GetWindowDC(target);
-                if (wdc) {
-                    ok = BitBlt(mem_dc, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH), wdc, 0, 0, SRCCOPY);
-                    ReleaseDC(target, wdc);
-                }
-            }
-            if (ok) {
-                GdiFlush();
-                int32_t next_slot = (g_frame->active_slot ^ 1) & 1;
-                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(bits);
-                uint32_t* d32 = reinterpret_cast<uint32_t*>(g_frame->pixels[next_slot]);
-                const size_t npix = static_cast<size_t>(kCapW) * static_cast<size_t>(kCapH);
-                for (size_t i = 0; i < npix; ++i) {
-                    uint32_t p = s32[i];
-                    d32[i] = ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | 0xFF000000u;
-                }
-                g_frame->slot_w[next_slot] = kCapW;
-                g_frame->slot_h[next_slot] = kCapH;
-                g_frame->active_slot = next_slot;
-                g_frame->capture_method = 4u;
-                g_frame->vc_ready = 1;
-                InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_frame->write_seq));
-                if (!logged_wincap_first) {
+
+            if (use_wgc) {
+                if (wgc_cap.poll_to_shm(g_frame) && !logged_wincap_first) {
                     logged_wincap_first = true;
-                    log_info("vc_console: Window Capture first frame OK (960x540)");
+                    char msg[128];
+                    int32_t s = g_frame->active_slot & 1;
+                    snprintf(msg, sizeof(msg),
+                             "vc_console: WGC Window Capture first frame OK (%ux%u)",
+                             g_frame->slot_w[s], g_frame->slot_h[s]);
+                    log_info(msg);
                 }
-            } else if (!logged_wincap_err) {
-                logged_wincap_err = true;
-                char emsg[128];
-                snprintf(emsg, sizeof(emsg), "vc_console: Window Capture PrintWindow+BitBlt failed (err=%lu)", GetLastError());
-                log_warn(emsg);
+            } else if (bits && mem_dc) {
+                BOOL ok = PrintWindow(target, mem_dc, 2u /*PW_RENDERFULLCONTENT*/);
+                if (!ok) ok = PrintWindow(target, mem_dc, 0u);
+                if (!ok) {
+                    HDC wdc = GetWindowDC(target);
+                    if (wdc) {
+                        ok = BitBlt(mem_dc, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH), wdc, 0, 0, SRCCOPY);
+                        ReleaseDC(target, wdc);
+                    }
+                }
+                if (ok) {
+                    GdiFlush();
+                    int32_t next_slot = (g_frame->active_slot ^ 1) & 1;
+                    bgra_to_rgba_sse2_copy(g_frame->pixels[next_slot],
+                                           static_cast<const uint8_t*>(bits),
+                                           kCapW, kCapH, kCapW * 4u);
+                    g_frame->slot_w[next_slot] = kCapW;
+                    g_frame->slot_h[next_slot] = kCapH;
+                    g_frame->active_slot = next_slot;
+                    g_frame->capture_method = 4u;
+                    g_frame->vc_ready = 1;
+                    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_frame->write_seq));
+                    if (!logged_wincap_first) {
+                        logged_wincap_first = true;
+                        log_info("vc_console: Window Capture first frame OK (960x540, PrintWindow+SSE2)");
+                    }
+                } else if (!logged_wincap_err) {
+                    logged_wincap_err = true;
+                    char emsg[128];
+                    snprintf(emsg, sizeof(emsg), "vc_console: Window Capture PrintWindow+BitBlt failed (err=%lu)", GetLastError());
+                    log_warn(emsg);
+                }
             }
         }
 
@@ -3004,9 +4003,10 @@ DWORD WINAPI win_capture_thread(LPVOID) {
                 }
             }
         }
-        Sleep(33);
+        Sleep(use_wgc ? 8 : 16);
     }
 
+    wgc_cap.shutdown();
     if (old_bmp) SelectObject(mem_dc, old_bmp);
     if (bmp) DeleteObject(bmp);
     if (mem_dc) DeleteDC(mem_dc);
@@ -3023,6 +4023,11 @@ void detach_tv_bink() {
                        g_tv_entity, static_cast<int32_t>(g_tv_rt_hash), -1);
     }
     g_tv_bink_ptr.store(nullptr);
+    g_tv_fb_ptr.store(nullptr, std::memory_order_release);
+    g_tv_last_injected_seq.store(-1, std::memory_order_relaxed);
+    g_tv_bink_seq.store(-1, std::memory_order_relaxed);
+    g_last_bink_decode_ms.store(0, std::memory_order_relaxed);
+    g_pause_probe_until_ms.store(0, std::memory_order_relaxed);
     g_capture_bink_tid.store(0);
     g_active_bink_handle = -1;
     g_bink_probe_cooldown_s = 0.0;
@@ -3273,14 +4278,14 @@ bool is_host_foreground() {
 
 void pace_tv_frame_if_needed(bool active_at_tv, bool boot_clip_running, double dt_seconds) {
     int target_fps = g_cfg.tv_fps_stabilizer;
+    // During GTA VI's sensitive 6-second 198f console boot clip, ALWAYS pace <=20 FPS so VODKA never kicks Jason off the couch!
+    if (boot_clip_running && active_at_tv) {
+        if (target_fps <= 0 || target_fps > 20) target_fps = 20;
+    }
     if (!active_at_tv || target_fps <= 0 || g_qpc_freq <= 0 || !is_host_foreground()) {
         set_tv_timer_resolution(false);
         g_last_tv_pace_qpc = 0;
         return;
-    }
-    // During GTA VI's sensitive 6-second 198f console boot clip, cap <=22 FPS so VODKA Bink2/audio never starves!
-    if (boot_clip_running && target_fps > 22) {
-        target_fps = 22;
     }
     // If VODKA itself is already running at or below target_fps, NEVER sleep on the script thread!
     if (dt_seconds >= (0.98 / static_cast<double>(target_fps))) {
@@ -4277,10 +5282,10 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 if (g_frame && !g_frame->vc_ready && g_frame->write_seq == 0 &&
                     !g_wincap_active.load(std::memory_order_relaxed) && game_has_proxy_dll(get_active_game().exe)) {
                     g_vc_spawn_wait_s += dt_seconds;
-                    if (g_vc_spawn_wait_s >= 8.0 && g_vc_retry_count < 2) {
+                    if (g_vc_spawn_wait_s >= 18.0 && g_vc_retry_count < 2) {
                         g_vc_spawn_wait_s = 0.0;
                         g_vc_retry_count++;
-                        log_warn("vc_console: gta-vc.exe stalled during startup (vc_ready=0 after 8s); auto-retrying");
+                        log_warn("vc_console: gta-vc.exe stalled during startup (vc_ready=0 after 18s); auto-retrying");
                         HANDLE old_proc = nullptr;
                         if (g_proc_lock_init) EnterCriticalSection(&g_proc_lock);
                         old_proc = g_vc_proc;
@@ -4309,40 +5314,52 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         if (g_input) {
             g_input->reserved[0] = static_cast<uint32_t>(g_cfg.vc_fps_limit);
         }
+        g_gta_tick_count++;
         g_fps_accum_s += dt_seconds;
         if (g_fps_accum_s >= 1.0) {
-            uint32_t cur_vc = g_frame ? static_cast<uint32_t>(g_frame->write_seq) : 0;
-            uint32_t cur_tv = g_tv_inject_count.load(std::memory_order_relaxed);
-            g_vc_fps_measured = static_cast<int>((cur_vc - g_fps_last_vc_seq) / g_fps_accum_s + 0.5);
-            g_tv_fps_measured = static_cast<int>((cur_tv - g_fps_last_tv_cnt) / g_fps_accum_s + 0.5);
+            uint32_t cur_vc  = g_frame ? static_cast<uint32_t>(g_frame->write_seq) : 0;
+            uint32_t cur_tv  = g_tv_inject_count.load(std::memory_order_relaxed);
+            uint32_t cur_bw  = g_tv_binkwait_count.load(std::memory_order_relaxed);
+            uint32_t cur_obw = g_other_binkwait_count.load(std::memory_order_relaxed);
+            uint32_t cur_dec = g_tv_decode_count.load(std::memory_order_relaxed);
+            uint32_t cur_dir = g_tv_direct_count.load(std::memory_order_relaxed);
+            g_vc_fps_measured  = static_cast<int>((cur_vc - g_fps_last_vc_seq) / g_fps_accum_s + 0.5);
+            g_tv_fps_measured  = static_cast<int>((cur_tv - g_fps_last_tv_cnt) / g_fps_accum_s + 0.5);
+            g_bw_fps_measured  = static_cast<int>((cur_bw - g_fps_last_bw_cnt) / g_fps_accum_s + 0.5);
+            g_obw_fps_measured = static_cast<int>((cur_obw - g_fps_last_obw_cnt) / g_fps_accum_s + 0.5);
+            g_dec_fps_measured = static_cast<int>((cur_dec - g_fps_last_dec_cnt) / g_fps_accum_s + 0.5);
+            g_dir_fps_measured = static_cast<int>((cur_dir - g_fps_last_dir_cnt) / g_fps_accum_s + 0.5);
+            g_gta_fps_measured = static_cast<int>(g_gta_tick_count / g_fps_accum_s + 0.5);
             if (g_vc_fps_measured < 0 || g_vc_fps_measured > 999) g_vc_fps_measured = 0;
             if (g_tv_fps_measured < 0 || g_tv_fps_measured > 999) g_tv_fps_measured = 0;
+            if (g_bw_fps_measured < 0 || g_bw_fps_measured > 999) g_bw_fps_measured = 0;
+            if (g_obw_fps_measured < 0 || g_obw_fps_measured > 999) g_obw_fps_measured = 0;
+            if (g_dec_fps_measured < 0 || g_dec_fps_measured > 999) g_dec_fps_measured = 0;
+            if (g_dir_fps_measured < 0 || g_dir_fps_measured > 999) g_dir_fps_measured = 0;
             g_fps_last_vc_seq = cur_vc;
             g_fps_last_tv_cnt = cur_tv;
+            g_fps_last_bw_cnt = cur_bw;
+            g_fps_last_obw_cnt = cur_obw;
+            g_fps_last_dec_cnt = cur_dec;
+            g_fps_last_dir_cnt = cur_dir;
+            g_gta_tick_count = 0;
             g_fps_accum_s = 0.0;
 
             g_perf_log_accum_s += 1.0;
             if (g_perf_log_accum_s >= 5.0 && g_frame && g_frame->vc_ready) {
                 g_perf_log_accum_s = 0.0;
-                int active_streams = 0;
-                int fn_b = -1, fn_a = -1;
-                if (g_bink_lock_init) {
-                    EnterCriticalSection(&g_bink_lock);
-                    for (const auto& be : g_binks) {
-                        if (be.bink && be.logged_inject) {
-                            active_streams++;
-                            fn_b = be.last_fn_before;
-                            fn_a = be.last_fn_after;
-                        }
-                    }
-                    LeaveCriticalSection(&g_bink_lock);
-                }
-                char pmsg[192];
+                // Lock-free telemetry read (ZERO g_bink_lock contention on GTA VI script thread!)
+                void* tvp = g_tv_bink_ptr.load(std::memory_order_relaxed);
+                int active_streams = tvp ? 1 : g_perf_active_streams.load(std::memory_order_relaxed);
+                int fn_b = g_perf_fn_before.load(std::memory_order_relaxed);
+                int fn_a = g_perf_fn_after.load(std::memory_order_relaxed);
+                char pmsg[288];
                 snprintf(pmsg, sizeof(pmsg),
-                         "vc_console: [PERF] game_fps=%d tv_fps=%d inject_us=%u locked=%d streams=%d fn=%d->%d",
-                         g_vc_fps_measured, g_tv_fps_measured,
+                         "vc_console: [PERF] gta_fps=%d bw_fps=%d obw_fps=%d dec_fps=%d dir_fps=%d tv_fps=%d game_fps=%d inject_us=%u yuv_us=%u locked=%d streams=%d fn=%d->%d",
+                         g_gta_fps_measured, g_bw_fps_measured, g_obw_fps_measured, g_dec_fps_measured, g_dir_fps_measured, g_tv_fps_measured, g_vc_fps_measured,
                          g_last_inject_us.load(std::memory_order_relaxed),
-                         g_tv_bink_ptr.load(std::memory_order_relaxed) ? 1 : 0,
+                         g_last_yuv_us.load(std::memory_order_relaxed),
+                         tvp ? 1 : 0,
                          active_streams, fn_b, fn_a);
                 log_info(pmsg);
             }
@@ -4500,9 +5517,17 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 if (g_bink_loop_reset_s <= 0.0 || (g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr && g_vol_probe_cooldown_s <= 0.0)) {
                     if (g_bink_loop_reset_s <= 0.0) g_bink_loop_reset_s = 5.0;
                     g_vol_probe_cooldown_s = 2.0;
+                    bool need_lock = (g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr);
                     g_capture_bink_tid.store(GetCurrentThreadId());
-                    // Silent -50dB probe forces RAGE to invoke BinkSetVolume even if cached volume was already 0.0f!
-                    float probe_vol = (g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr) ? 0.00317f : 0.0f;
+                    if (need_lock) {
+                        // Zero-glitch BinkPause probe: hook_BinkPause captures exact TV Bink* and swallows the pause!
+                        g_pause_probe_until_ms.store(GetTickCount64() + 180ULL, std::memory_order_release);
+                        inv.call<void>(vise::natives::GRAPHICS::_PAUSE_BINK_MOVIE, g_active_bink_handle, true);
+                        inv.call<void>(vise::natives::GRAPHICS::_PAUSE_BINK_MOVIE, g_active_bink_handle, false);
+                        inv.call<void>(vise::natives::GRAPHICS::PLAY_BINK_MOVIE, g_active_bink_handle);
+                    }
+                    // Also keep TV Bink muted (and probe BinkSetVolume as secondary lock signal)
+                    float probe_vol = need_lock ? 0.00317f : 0.0f;
                     inv.call<void>(vise::natives::GRAPHICS::SET_BINK_MOVIE_VOLUME, g_active_bink_handle, probe_vol);
                     g_capture_bink_tid.store(0);
                 }
@@ -4532,19 +5557,45 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                                  "vc_console: Attached 3D Bink handle=%d to TV entity (rt_hash=0x%X rt_id=%d upd_ent=%d upd_mdl=%d)",
                                  g_active_bink_handle, g_tv_rt_hash, g_tv_rt_id, upd_ent ? 1 : 0, upd_mdl ? 1 : 0);
                         log_info(msg);
-                    } else if (g_tv_update_cooldown_s <= 0.0 && g_tv_rt_hash != 0) {
-                        g_tv_update_cooldown_s = 0.5;
-                        // Re-assert our Bink handle onto TV entity after console boot clip finishes so menu doesn't take over
+                    } else if (g_tv_rt_hash != 0) {
+                        // CRITICAL: Call _UPDATE_BINK_MOVIE_ON_ENTITY EVERY GTA VI tick (ZERO 0.5s cooldown!)
+                        // RAGE resets the movie's active/visible flag ([this+0x5f2]) each frame, so a 0.5s cooldown
+                        // throttled bwMovie::DecodeStep (BinkWait/BinkDoFrameAsyncMulti) down to 2 FPS!
                         inv.call<bool>(vise::natives::GRAPHICS::_UPDATE_BINK_MOVIE_ON_ENTITY,
                                        g_tv_entity, static_cast<int32_t>(g_tv_rt_hash), g_active_bink_handle);
-                        if (g_tv_rt_id <= 0) {
-                            int32_t new_rt = inv.call<int32_t>(vise::natives::HUD::_GET_ENTITY_RENDER_TARGET_ID,
-                                                               g_tv_entity, static_cast<int32_t>(g_tv_rt_hash));
-                            if (new_rt > 0) {
-                                g_tv_rt_id = new_rt;
-                                char msg[128];
-                                snprintf(msg, sizeof(msg), "vc_console: Resolved live TV RenderTarget rt_id=%d", g_tv_rt_id);
-                                log_info(msg);
+                        if (g_tv_update_cooldown_s <= 0.0) {
+                            g_tv_update_cooldown_s = 0.5;
+                            if (g_tv_rt_id <= 0) {
+                                int32_t new_rt = inv.call<int32_t>(vise::natives::HUD::_GET_ENTITY_RENDER_TARGET_ID,
+                                                                   g_tv_entity, static_cast<int32_t>(g_tv_rt_hash));
+                                if (new_rt > 0) {
+                                    g_tv_rt_id = new_rt;
+                                    char msg[128];
+                                    snprintf(msg, sizeof(msg), "vc_console: Resolved live TV RenderTarget rt_id=%d", g_tv_rt_id);
+                                    log_info(msg);
+                                }
+                            }
+                        }
+                    }
+
+                    // Safety-net direct push ONLY if RAGE's Bink decode pipeline genuinely stalled (>=120ms):
+                    // Never steals g_tv_bink_seq from hook_BinkWait (from_bink_decode=false), so RAGE always
+                    // runs BinkDoFrameAsyncMulti -> BinkNextFrame -> GPU upload whenever its Bink thread ticks!
+                    if (g_bink_lock_init) {
+                        void* tvp = g_tv_bink_ptr.load(std::memory_order_relaxed);
+                        uint64_t now_ms = GetTickCount64();
+                        uint64_t last_dec_ms = g_last_bink_decode_ms.load(std::memory_order_relaxed);
+                        if (tvp && last_dec_ms != 0 && (now_ms - last_dec_ms) >= 120ULL) {
+                            bool use_ui_now = g_launcher_active.load(std::memory_order_relaxed) || !(g_frame && g_frame->vc_ready);
+                            int32_t cur_seq = use_ui_now ? (0x40000000 + g_tv_ui_seq.load(std::memory_order_acquire))
+                                                         : g_frame->write_seq;
+                            if (g_tv_last_injected_seq.load(std::memory_order_relaxed) != cur_seq &&
+                                TryEnterCriticalSection(&g_bink_lock)) {
+                                if (BinkEntry* e = find_bink(tvp)) {
+                                    inject_vc_frame_into_bink(*e, false, false);
+                                    g_tv_direct_count.fetch_add(1, std::memory_order_relaxed);
+                                }
+                                LeaveCriticalSection(&g_bink_lock);
                             }
                         }
                     }
@@ -4901,7 +5952,7 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
             }
         };
 
-        draw_txt(px + 18.0f, py + 10.0f, "VICEBOX CONSOLE  v1.0", 20.0f, true, 1.0f, 1.0f, 1.0f, 1.0f);
+        draw_txt(px + 18.0f, py + 10.0f, "VICEBOX CONSOLE  v1.1.1", 20.0f, true, 1.0f, 1.0f, 1.0f, 1.0f);
 
         bool vc_on = g_console_active.load();
         bool fast_on = g_fast_bink_enabled.load(std::memory_order_relaxed) && (g_tv_attached_handle >= 0);
@@ -5236,7 +6287,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         }
     }
 
-    log_info("ViceBox Console v1.1.0 initialized (SSE2 3D TV + Async DX8/DX11 + Window Capture + Native Gamepad)");
+    ensure_yuv_worker_started();
+    log_info("ViceBox Console v1.2.0 initialized (VISE ABI 1.10 + Single-Slot Ping-Pong 3D TV + Calibrated YUV + WGC/DX11/DX8 + Native Gamepad)");
     return VISE_OK;
 }
 
@@ -5245,6 +6297,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         return;
 
     stop_vc_session();
+    stop_yuv_worker();
     remove_vodka_input_iat_hooks();
     remove_bink_iat_hooks();
     remove_game_wndproc();

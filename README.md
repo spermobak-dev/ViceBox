@@ -19,10 +19,10 @@
 
 <div align="center">
 
-[![ViceBox — GTA: Vice City on Jason's 3D TV in GTA VI](docs/demo.webp)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)
+[![ViceBox — GTA: Vice City on Jason's 3D TV in GTA VI](docs/demo.webp)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.2.0/ViceBox-v1.2.0-demo.mp4)
 
 *Real-time GTA: Vice City running directly on Jason's in-world 3D TV inside GTA VI — click preview for full 1080p60 video with sound.*  
-▶ **[Full Video 1080p60 — GitHub (`ViceBox-v1.1.0-demo.mp4`)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)** | **[Mirror — GTA HUB](https://git.gtahub.st/spermobak/ViceBox/releases/download/v1.1.0/ViceBox-v1.1.0-demo.mp4)**
+▶ **[Full Video 1080p60 — GitHub (`ViceBox-v1.2.0-demo.mp4`)](https://github.com/spermobak-dev/ViceBox/releases/download/v1.2.0/ViceBox-v1.2.0-demo.mp4)** | **[Mirror — GTA HUB](https://git.gtahub.st/spermobak/ViceBox/releases/download/v1.2.0/ViceBox-v1.2.0-demo.mp4)**
 
 </div>
 
@@ -30,18 +30,19 @@
 
 ## ✨ Features
 
-- **True 3D In-World TV Display Replacement** — Hooks GTA VI's `Bink2Scarlett.dll` IAT and streams live YUV420p frames straight onto Jason's 3D TV RenderTarget (`0xA928F050`), complete with in-world lighting, reflections, and perspective. Powered by an **SSE2 + non-temporal streaming-store fast path** and **async ping-pong GPU staging** in the DX8/DX11 proxies for smooth playback.
+- **True 3D In-World TV Display Replacement** — Hooks GTA VI's `Bink2Scarlett.dll` IAT (12/12 hooks including `BinkGoto`) and streams live YUV420p frames straight onto Jason's 3D TV RenderTarget (`0xA928F050`), complete with in-world lighting, reflections, and perspective. Powered by **single-slot Bink ping-pong** (halving RAM/GPU bandwidth), **auto-calibrated Bink2 YUV color matrix**, **SSE2 + non-temporal streaming stores**, **MMCSS RAGE Bink thread boost**, and **non-blocking 3-slot D3D11/WGC staging**.
 - **Interactive 3D TV Game Launcher** — Sit down at Jason's console and pick from up to **8 PC games or apps** rendered directly on the TV screen using keyboard, mouse, or gamepad.
-- **Multi-Engine & Desktop App Support (DX8 x86 + DX11 / Unity x64 + Window Capture)** —
-  - `d3d8.dll` + `dinput8.dll` (32-bit) for classic DirectX 8 titles like **GTA: Vice City** (`gta-vc.exe`) with native DirectInput8 gamepad passthrough.
-  - `dxgi.dll` (64-bit) with synthetic Win32 RawInput (`WM_INPUT`) for modern **DirectX 11 / Unity** games.
-  - **Window Capture mode** (no proxy DLL needed) for browsers (Chrome, Edge, Brave, Firefox) and regular Windows desktop apps.
+- **Multi-Engine & Desktop App Support (DX8 x86 + DX11 / Unity x64 + WGC Window Capture)** —
+  - `d3d8.dll` + `dinput8.dll` (32-bit) for classic DirectX 8 titles like **GTA: Vice City** (`gta-vc.exe`) with zero-lag single staging, GPU/CPU priority boost, instant keyboard/mouse forwarding, and native DirectInput8 gamepad passthrough.
+  - `dxgi.dll` (64-bit) with non-blocking 3-slot `D3D11_MAP_FLAG_DO_NOT_WAIT` staging, `SetGPUThreadPriority(7)`, and synthetic Win32 RawInput (`WM_INPUT`) for modern **DirectX 11 / Unity** games.
+  - **WGC Window Capture mode** (Windows.Graphics.Capture D3D11 async staging + SSE2 BGRA→RGBA with automatic `PrintWindow` fallback, no proxy DLL needed) for browsers (Chrome, Edge, Brave, Firefox) and regular Windows desktop apps.
 - **Full Gamepad Support & Native TV Game Blocker** — Navigate both the 3D TV Launcher and `F12` Settings Menu with a controller, use hold combos (`LB+Start` Fullscreen, `LB+Y` Picker, `RB+Back` Settings, `LB+Back` Stop), pass native DirectInput8/XInput directly to console games, and automatically block GTA VI's built-in TV mini-games while sitting at the console (`R` / `B` still stands Jason up).
 - **100% Transparent Standalone Mode** — Proxy DLLs stay completely inactive when you launch your games normally outside GTA VI (activated only when `MOD4VC_EMBEDDED=1`).
-- **Seamless Fullscreen & Native GTA VI HUD** — Toggle fullscreen (`PgUp`) at any time, with bottom-right prompts styled to match GTA VI's native console HUD.
+- **Seamless Fullscreen & Native GTA VI HUD** — Toggle fullscreen (`PgUp`) at any time, with bottom-right prompts styled to match GTA VI's native console HUD (built for **VISE v1.0.1 / ABI 1.10**, including external D3D11 HUD rendering under DLSS Frame Generation).
 - **In-Game Settings & Keybind Editor (`F12`)** — Live FPS/resolution/gamepad telemetry, FPS cap, optional TV FPS stabilizer, brightness, aspect ratio, Zero-Decode fast path, live RU/EN language toggle, and custom key rebinding with full mouse & gamepad support.
-- **Modern GUI Launcher (`ViceBoxLauncher.exe`)** —
-  - Auto-detect or browse your **VODKA / Vodka Continued / TEQUILA / LARP (LMB) / Anachronic / Flamingo** runner folder (or any VISE-compatible GTA VI runner).
+- **Redesigned GUI Launcher (`ViceBoxLauncher.exe`)** —
+  - Clean obsidian hardware UI with single-line navigation, auto-detection of **VODKA / Vodka Continued / TEQUILA / LARP (LMB) / Anachronic / Flamingo** (automatically launching `vodka-launcher.exe` when present).
+  - **Built-in Full Auto-Updater (GitHub + GTAHub Mirror + VISE)** — Automatically checks and updates **ViceBox** (launcher + `.asi` + all proxy DLLs) from GitHub with seamless failover to the **GTAHub (`git.gtahub.st`)** mirror, AND checks/installs **VISE** updates with SHA-256 verification in one click.
   - Add, edit, and manage up to 8 `.exe` games or browsers with automatic 32-bit/64-bit/Window Capture detection and automatic proxy DLL installation.
   - **One-click Mod Enable / Disable toggle** (uses VISE's native `plugins/.disabled/` folder — restores vanilla GTA VI cleanly without losing settings).
   - **Instant RU / EN language switcher** synced between the GUI launcher and the in-game 3D TV / HUD.

@@ -120,12 +120,18 @@ PFN_Reset g_orig_Reset = nullptr;
 PFN_Present g_orig_Present = nullptr;
 
 IDirect3DDevice8* g_vc_device = nullptr;
-IDirect3DSurface8* g_staging[2] = { nullptr, nullptr };
-bool g_staging_ready[2] = { false, false };
-int g_staging_idx = 0;
+IDirect3DSurface8* g_staging = nullptr;
 UINT g_staging_w = 0;
 UINT g_staging_h = 0;
 DWORD g_staging_fmt = 0;
+
+// Per-5s D3D8 capture/present telemetry
+LARGE_INTEGER g_perf_start_qpc{};
+uint32_t g_perf_frames = 0;
+uint64_t g_perf_copy_us = 0;
+uint64_t g_perf_lock_us = 0;
+uint64_t g_perf_present_us = 0;
+uint64_t g_perf_max_frame_us = 0;
 
 HWND g_vc_hwnd = nullptr;
 WNDPROC g_orig_wndproc = nullptr;
@@ -369,7 +375,8 @@ void sync_vc_keyboard_messages() {
     HWND hwnd = g_vc_hwnd;
     if (!hwnd || !IsWindow(hwnd)) return;
 
-    EnterCriticalSection(&g_kbd_lock);
+    // Fast lock-free skip when kbd_pump_thread is already pumping
+    if (!TryEnterCriticalSection(&g_kbd_lock)) return;
     if (!g_fg_msg_sent) {
         g_fg_msg_sent = true;
         PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
@@ -423,12 +430,13 @@ void sync_vc_keyboard_messages() {
 }
 
 DWORD WINAPI kbd_pump_thread(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     while (true) {
         if (g_frame && g_frame->vc_shutdown_req != 0) break;
         if (g_frame && g_frame->vc_ready != 0) {
             sync_vc_keyboard_messages();
         }
-        Sleep(8);
+        Sleep(2);
     }
     return 0;
 }
@@ -586,15 +594,11 @@ void fixup_present_params(IDirect3D8* d3d, D3DPRESENT_PARAMETERS8* pp) {
 }
 
 void release_staging() {
-    for (int i = 0; i < 2; ++i) {
-        if (g_staging[i]) {
-            void** vtbl = *reinterpret_cast<void***>(g_staging[i]);
-            reinterpret_cast<PFN_Release>(vtbl[2])(g_staging[i]);
-            g_staging[i] = nullptr;
-        }
-        g_staging_ready[i] = false;
+    if (g_staging) {
+        void** vtbl = *reinterpret_cast<void***>(g_staging);
+        reinterpret_cast<PFN_Release>(vtbl[2])(g_staging);
+        g_staging = nullptr;
     }
-    g_staging_idx = 0;
     g_staging_w = 0;
     g_staging_h = 0;
     g_staging_fmt = 0;
@@ -678,35 +682,40 @@ void capture_frame(IDirect3DDevice8* dev) {
     UINT ch = desc.Height <= VC_IPC_MAX_H ? desc.Height : VC_IPC_MAX_H;
     uint32_t method = 0;
 
-    IDirect3DSurface8* target = nullptr;
-    if (!g_staging[0] || !g_staging[1] || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
+    if (!g_staging || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
         release_staging();
-        HRESULT hr0 = create_img(dev, desc.Width, desc.Height, desc.Format, &g_staging[0]);
-        HRESULT hr1 = create_img(dev, desc.Width, desc.Height, desc.Format, &g_staging[1]);
-        if (SUCCEEDED(hr0) && g_staging[0]) {
+        if (SUCCEEDED(create_img(dev, desc.Width, desc.Height, desc.Format, &g_staging)) && g_staging) {
             g_staging_w = desc.Width;
             g_staging_h = desc.Height;
             g_staging_fmt = desc.Format;
-            if (FAILED(hr1)) g_staging[1] = nullptr;
+            log_msg("Allocated staging surface (%ux%u fmt=%lu, zero-lag readback)",
+                    desc.Width, desc.Height, (unsigned long)desc.Format);
+        } else {
+            g_staging = nullptr;
         }
     }
 
-    if (g_staging[0]) {
-        int wr = (g_staging[1] != nullptr) ? (g_staging_idx & 1) : 0;
-        int rd = (g_staging[1] != nullptr) ? (wr ^ 1) : 0;
-        HRESULT hr_cp = copy_rects(dev, bb, nullptr, 0, g_staging[wr], nullptr);
+    // D3D8 CopyRects(VRAM backbuffer -> D3DPOOL_SYSTEMMEM) completes synchronously on WDDM,
+    // so read the freshly copied surface immediately (0-frame latency instead of 3-frame FIFO lag!).
+    LARGE_INTEGER t0{}, t1{}, t2{};
+    if (g_qpc_freq.QuadPart > 0) QueryPerformanceCounter(&t0);
+
+    IDirect3DSurface8* target = nullptr;
+    if (g_staging) {
+        HRESULT hr_cp = copy_rects(dev, bb, nullptr, 0, g_staging, nullptr);
         if (SUCCEEDED(hr_cp)) {
-            g_staging_ready[wr] = true;
-            // Read previous frame's already-DMA'd staging surface (ZERO GPU pipeline stall!)
-            target = g_staging_ready[rd] ? g_staging[rd] : g_staging[wr];
+            target = g_staging;
             method = 1;
-            g_staging_idx = rd;
+        } else {
+            g_frame->last_hr = static_cast<uint32_t>(hr_cp);
         }
     }
     if (!target) {
         target = bb;
         method = 2;
     }
+
+    if (g_qpc_freq.QuadPart > 0) QueryPerformanceCounter(&t1);
 
     void** tvtbl = *reinterpret_cast<void***>(target);
     auto lock_rect = reinterpret_cast<PFN_SurfaceLockRect>(tvtbl[9]);
@@ -731,14 +740,17 @@ void capture_frame(IDirect3DDevice8* dev) {
 
         if (!g_logged_first_frame) {
             g_logged_first_frame = true;
-            log_msg("First frame captured: %ux%u fmt=%lu method=%u pitch=%d", cw, ch,
+            log_msg("First frame captured: %ux%u fmt=%lu method=%u pitch=%d (zero-lag)", cw, ch,
                     (unsigned long)desc.Format, method, lr.Pitch);
         }
     } else {
         g_frame->last_hr = static_cast<uint32_t>(hr);
-        if (!g_logged_first_frame) {
-            log_msg("LockRect failed: hr=0x%08lx method=%u fmt=%lu", (unsigned long)hr, method, (unsigned long)desc.Format);
-        }
+    }
+
+    if (g_qpc_freq.QuadPart > 0) {
+        QueryPerformanceCounter(&t2);
+        g_perf_copy_us += static_cast<uint64_t>(((t1.QuadPart - t0.QuadPart) * 1000000LL) / g_qpc_freq.QuadPart);
+        g_perf_lock_us += static_cast<uint64_t>(((t2.QuadPart - t1.QuadPart) * 1000000LL) / g_qpc_freq.QuadPart);
     }
 
     surf_release(bb);
@@ -747,8 +759,7 @@ void capture_frame(IDirect3DDevice8* dev) {
 ULONG WINAPI hook_DeviceRelease(IDirect3DDevice8* self) {
     if (self == g_vc_device) {
         EnterCriticalSection(&g_lock);
-        // Check refcount after AddRef/Release trick or simply release staging before final drop
-        if (g_staging[0] || g_staging[1]) {
+        if (g_staging) {
             void** vtbl = *reinterpret_cast<void***>(self);
             ULONG rc = reinterpret_cast<PFN_AddRef>(vtbl[1])(self);
             // If rc == 2, then self is at refcount 1 before this Release
@@ -821,20 +832,81 @@ void pace_frame() {
     }
 }
 
+// Raise CPU + WDDM GPU scheduling priority for embedded gta-vc.exe so its tiny DX8 frames
+// never starve behind GTA VI's 100%-CPU Priority-12 threads or heavy DX12+DLSS GPU frames!
+void boost_gpu_scheduling_priority() {
+    BOOL cpu_ok = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    BOOL thr_ok = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    log_msg("CPU priority boost: HIGH_PRIORITY_CLASS=%d render_thread_ABOVE_NORMAL=%d",
+            cpu_ok ? 1 : 0, thr_ok ? 1 : 0);
+
+    HMODULE gdi = GetModuleHandleA("gdi32.dll");
+    if (!gdi) gdi = LoadLibraryA("gdi32.dll");
+    if (!gdi) return;
+    typedef LONG (WINAPI *PFN_D3DKMTSetProcPrio)(HANDLE, int);
+    auto fn = reinterpret_cast<PFN_D3DKMTSetProcPrio>(
+        GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"));
+    if (!fn) return;
+    // 4 = HIGH, 3 = ABOVE_NORMAL
+    LONG st = fn(GetCurrentProcess(), 4);
+    int used = 4;
+    if (st != 0) {
+        st = fn(GetCurrentProcess(), 3);
+        used = 3;
+    }
+    log_msg("D3DKMTSetProcessSchedulingPriorityClass(cls=%d) -> 0x%08lx", used, (unsigned long)st);
+}
+
 HRESULT WINAPI hook_Present(IDirect3DDevice8* self, const RECT* src, const RECT* dst, HWND ovr, const RGNDATA* dirty) {
+    LARGE_INTEGER tp0{}, tp1{}, tp2{};
     if (self == g_vc_device) {
         if (g_frame && g_frame->vc_shutdown_req != 0) {
             log_msg("Shutdown requested via IPC, exiting cleanly");
             release_staging();
             ExitProcess(0);
         }
+        if (g_qpc_freq.QuadPart > 0) QueryPerformanceCounter(&tp0);
         EnterCriticalSection(&g_lock);
         capture_frame(self);
         LeaveCriticalSection(&g_lock);
         sync_vc_keyboard_messages();
+        if (g_qpc_freq.QuadPart > 0) QueryPerformanceCounter(&tp1);
     }
-    HRESULT hr = g_orig_Present(self, src, dst, ovr, dirty);
+    // Skip redundant DWM/WS_EX_LAYERED Present blits on the invisible (alpha=0) window!
+    // Calling Present() every frame on a layered HWND forced a 10-40ms DWM sync stall on RTX 5060.
+    // Present once on warmup frames and every 120 frames to keep the D3D8 runtime housekeeping healthy.
+    HRESULT hr = S_OK;
+    if (self != g_vc_device || g_frame_counter <= 2 || (g_frame_counter % 120u) == 0u) {
+        hr = g_orig_Present(self, src, dst, ovr, dirty);
+    }
     if (self == g_vc_device) {
+        if (g_qpc_freq.QuadPart > 0) {
+            QueryPerformanceCounter(&tp2);
+            uint64_t pres_us = static_cast<uint64_t>(((tp2.QuadPart - tp1.QuadPart) * 1000000LL) / g_qpc_freq.QuadPart);
+            uint64_t tot_us  = static_cast<uint64_t>(((tp2.QuadPart - tp0.QuadPart) * 1000000LL) / g_qpc_freq.QuadPart);
+            g_perf_present_us += pres_us;
+            if (tot_us > g_perf_max_frame_us) g_perf_max_frame_us = tot_us;
+            g_perf_frames++;
+            if (g_perf_start_qpc.QuadPart == 0) {
+                g_perf_start_qpc = tp2;
+            } else {
+                double dt = static_cast<double>(tp2.QuadPart - g_perf_start_qpc.QuadPart) / static_cast<double>(g_qpc_freq.QuadPart);
+                if (dt >= 5.0 && g_perf_frames > 0) {
+                    log_msg("[D3D8 PERF] fps=%.1f avg_lock_us=%llu avg_copy_us=%llu avg_present_us=%llu max_hook_us=%llu",
+                            static_cast<double>(g_perf_frames) / dt,
+                            (unsigned long long)(g_perf_lock_us / g_perf_frames),
+                            (unsigned long long)(g_perf_copy_us / g_perf_frames),
+                            (unsigned long long)(g_perf_present_us / g_perf_frames),
+                            (unsigned long long)g_perf_max_frame_us);
+                    g_perf_start_qpc = tp2;
+                    g_perf_frames = 0;
+                    g_perf_lock_us = 0;
+                    g_perf_copy_us = 0;
+                    g_perf_present_us = 0;
+                    g_perf_max_frame_us = 0;
+                }
+            }
+        }
         pace_frame();
     }
     return hr;
@@ -986,6 +1058,7 @@ HRESULT WINAPI hook_CreateDevice(IDirect3D8* self, UINT adapter, DWORD dev_type,
             g_orig_Present = reinterpret_cast<PFN_Present>(orig_pre);
         }
         log_msg("Hooked IDirect3DDevice8 Release/Reset/Present");
+        boost_gpu_scheduling_priority();
         if (!g_intro_skip_started) {
             g_intro_skip_started = true;
             HANDLE h = CreateThread(nullptr, 0, intro_skip_thread, nullptr, 0, nullptr);
@@ -1060,6 +1133,7 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
         g_kbd_lock_init = true;
         bool emb = is_embedded();
         if (emb) {
+            SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             char fps_buf[32] = {};
             DWORD n = GetEnvironmentVariableA("MOD4VC_FPS_LIMIT", fps_buf, sizeof(fps_buf));
             if (n > 0 && n < sizeof(fps_buf)) {

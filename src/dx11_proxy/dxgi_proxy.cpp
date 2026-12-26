@@ -50,12 +50,14 @@ PFN_Present                g_orig_Present = nullptr;
 PFN_Present1               g_orig_Present1 = nullptr;
 PFN_ResizeBuffers          g_orig_ResizeBuffers = nullptr;
 
+constexpr uint64_t   kDx11StagingCount = 3;
 IDXGISwapChain*      g_swapchain = nullptr;
 ID3D11Device*        g_d3d11_dev = nullptr;
 ID3D11DeviceContext* g_d3d11_ctx = nullptr;
-ID3D11Texture2D*     g_staging[2] = { nullptr, nullptr };
-bool                 g_staging_ready[2] = { false, false };
-int                  g_staging_idx = 0;
+ID3D11Texture2D*     g_staging[kDx11StagingCount] = {};
+bool                 g_staging_busy[kDx11StagingCount] = {};
+uint64_t             g_staging_in = 0;
+uint64_t             g_staging_out = 0;
 ID3D11Texture2D*     g_resolve = nullptr;
 UINT                 g_staging_w = 0;
 UINT                 g_staging_h = 0;
@@ -619,22 +621,24 @@ void sync_input_messages() {
 }
 
 DWORD WINAPI input_pump_thread(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     while (true) {
         if (g_frame && g_frame->vc_shutdown_req != 0) break;
         if (g_frame && g_frame->vc_ready != 0) {
             sync_input_messages();
         }
-        Sleep(8);
+        Sleep(2);
     }
     return 0;
 }
 
 void release_staging() {
-    for (int i = 0; i < 2; ++i) {
+    for (uint64_t i = 0; i < kDx11StagingCount; ++i) {
         if (g_staging[i]) { g_staging[i]->Release(); g_staging[i] = nullptr; }
-        g_staging_ready[i] = false;
+        g_staging_busy[i] = false;
     }
-    g_staging_idx = 0;
+    g_staging_in = 0;
+    g_staging_out = 0;
     if (g_resolve) { g_resolve->Release(); g_resolve = nullptr; }
     g_staging_w = 0;
     g_staging_h = 0;
@@ -658,7 +662,7 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
         return;
     }
 
-    if (!g_staging[0] || !g_staging[1] || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
+    if (!g_staging[0] || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
         release_staging();
         D3D11_TEXTURE2D_DESC sd{};
         sd.Width = desc.Width;
@@ -669,10 +673,15 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
         sd.SampleDesc.Count = 1;
         sd.Usage = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        HRESULT hr0 = g_d3d11_dev->CreateTexture2D(&sd, nullptr, &g_staging[0]);
-        HRESULT hr1 = g_d3d11_dev->CreateTexture2D(&sd, nullptr, &g_staging[1]);
-        if (SUCCEEDED(hr0) && g_staging[0]) {
-            if (FAILED(hr1)) g_staging[1] = nullptr;
+        uint64_t created = 0;
+        for (uint64_t i = 0; i < kDx11StagingCount; ++i) {
+            if (SUCCEEDED(g_d3d11_dev->CreateTexture2D(&sd, nullptr, &g_staging[i])) && g_staging[i]) {
+                created++;
+            } else {
+                g_staging[i] = nullptr;
+            }
+        }
+        if (created > 0) {
             g_staging_w = desc.Width;
             g_staging_h = desc.Height;
             g_staging_fmt = desc.Format;
@@ -682,25 +691,48 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
                 rd.CPUAccessFlags = 0;
                 g_d3d11_dev->CreateTexture2D(&rd, nullptr, &g_resolve);
             }
+            log_msg("Allocated %llu/%llu async DX11 staging surfaces (%ux%u fmt=%u, DO_NOT_WAIT)",
+                    static_cast<unsigned long long>(created), static_cast<unsigned long long>(kDx11StagingCount),
+                    desc.Width, desc.Height, static_cast<unsigned>(desc.Format));
         }
     }
 
-    if (g_staging[0]) {
-        int wr = (g_staging[1] != nullptr) ? (g_staging_idx & 1) : 0;
-        int rd = (g_staging[1] != nullptr) ? (wr ^ 1) : 0;
-        if (desc.SampleDesc.Count > 1 && g_resolve) {
-            g_d3d11_ctx->ResolveSubresource(g_resolve, 0, bb, 0, desc.Format);
-            g_d3d11_ctx->CopyResource(g_staging[wr], g_resolve);
-        } else {
-            g_d3d11_ctx->CopyResource(g_staging[wr], bb);
-        }
-        g_staging_ready[wr] = true;
-        ID3D11Texture2D* read_tex = g_staging_ready[rd] ? g_staging[rd] : g_staging[wr];
-        g_staging_idx = rd;
+    // 3-slot non-blocking async readback ring:
+    // 1. Enqueue GPU copy into next free slot & flush.
+    // 2. Scan backwards from newest submitted slot with D3D11_MAP_FLAG_DO_NOT_WAIT (ZERO GPU stall!).
+    uint64_t active_cnt = 0;
+    for (uint64_t i = 0; i < kDx11StagingCount; ++i) if (g_staging[i]) active_cnt++;
 
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        hr = g_d3d11_ctx->Map(read_tex, 0, D3D11_MAP_READ, 0, &mapped);
-        if (SUCCEEDED(hr) && mapped.pData) {
+    if (active_cnt > 0) {
+        uint64_t wr = g_staging_in % active_cnt;
+        if (g_staging_busy[wr]) {
+            D3D11_MAPPED_SUBRESOURCE drain{};
+            if (SUCCEEDED(g_d3d11_ctx->Map(g_staging[wr], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &drain))) {
+                g_d3d11_ctx->Unmap(g_staging[wr], 0);
+                g_staging_busy[wr] = false;
+                if (g_staging_out + active_cnt <= g_staging_in) g_staging_out = g_staging_in + 1 - active_cnt;
+            }
+        }
+        if (!g_staging_busy[wr]) {
+            if (desc.SampleDesc.Count > 1 && g_resolve) {
+                g_d3d11_ctx->ResolveSubresource(g_resolve, 0, bb, 0, desc.Format);
+                g_d3d11_ctx->CopyResource(g_staging[wr], g_resolve);
+            } else {
+                g_d3d11_ctx->CopyResource(g_staging[wr], bb);
+            }
+            g_d3d11_ctx->Flush();
+            g_staging_busy[wr] = true;
+            g_staging_in++;
+        }
+
+        UINT map_flags = g_logged_first_frame ? D3D11_MAP_FLAG_DO_NOT_WAIT : 0u;
+        for (uint64_t n = g_staging_in; n > g_staging_out; --n) {
+            uint64_t idx = (n - 1) % active_cnt;
+            if (!g_staging_busy[idx] || !g_staging[idx]) continue;
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            hr = g_d3d11_ctx->Map(g_staging[idx], 0, D3D11_MAP_READ, map_flags, &mapped);
+            if (FAILED(hr) || !mapped.pData) continue;
+
             UINT cw = desc.Width <= VC_IPC_MAX_W ? desc.Width : VC_IPC_MAX_W;
             UINT ch = desc.Height <= VC_IPC_MAX_H ? desc.Height : VC_IPC_MAX_H;
             int32_t slot = (g_frame->active_slot ^ 1) & 1;
@@ -764,7 +796,9 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
                     }
                 }
             }
-            g_d3d11_ctx->Unmap(read_tex, 0);
+            g_d3d11_ctx->Unmap(g_staging[idx], 0);
+            for (uint64_t k = g_staging_out; k < n; ++k) g_staging_busy[k % active_cnt] = false;
+            g_staging_out = n;
 
             g_frame->slot_w[slot] = cw;
             g_frame->slot_h[slot] = ch;
@@ -781,6 +815,7 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
                 log_msg("First DX11 frame captured: %ux%u fmt=%u pitch=%u", cw, ch,
                         static_cast<unsigned>(desc.Format), mapped.RowPitch);
             }
+            break;
         }
     }
 
@@ -864,6 +899,11 @@ void attach_swapchain(IUnknown* pDevice, HWND hwnd, UINT w, UINT h, IDXGISwapCha
             if (g_d3d11_dev) { g_d3d11_dev->Release(); g_d3d11_dev = nullptr; }
             g_d3d11_dev = d11;
             g_d3d11_dev->GetImmediateContext(&g_d3d11_ctx);
+            IDXGIDevice* dxgi_dev = nullptr;
+            if (SUCCEEDED(g_d3d11_dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) && dxgi_dev) {
+                dxgi_dev->SetGPUThreadPriority(7);
+                dxgi_dev->Release();
+            }
         }
     }
 
@@ -1025,10 +1065,11 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
         g_inp_lock_init = true;
         bool emb = is_embedded();
         if (emb) {
+            SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             QueryPerformanceFrequency(&g_qpc_freq);
             timeBeginPeriod(1);
             g_timer_period_set = true;
-            log_msg("dxgi.dll ATTACH embedded=1");
+            log_msg("dxgi.dll ATTACH embedded=1 (HIGH_PRIORITY_CLASS)");
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_timer_period_set) { timeEndPeriod(1); g_timer_period_set = false; }
