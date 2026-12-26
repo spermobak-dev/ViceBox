@@ -109,7 +109,8 @@ public partial class MainWindow : Window
         CmbEditEngine.Items.Clear();
         CmbEditEngine.Items.Add(_loc.T("engine_dx8"));
         CmbEditEngine.Items.Add(_loc.T("engine_dx11"));
-        CmbEditEngine.SelectedIndex = prevEngine >= 0 ? prevEngine : 1;
+        CmbEditEngine.Items.Add(_loc.T("engine_window"));
+        CmbEditEngine.SelectedIndex = prevEngine >= 0 ? Math.Min(prevEngine, 2) : 1;
 
         // Settings
         LblSecDisplayTitle.Text = _loc.T("sec_display_title");
@@ -117,6 +118,8 @@ public partial class MainWindow : Window
         LblOutputMode.Text = _loc.T("lbl_output_mode");
         LblFpsLimit.Text = _loc.T("lbl_fps_limit");
         LblBrightness.Text = _loc.T("lbl_brightness");
+        LblTvStabilizer.Text = _loc.T("lbl_tv_stabilizer");
+        LblBlockNative.Text = _loc.T("lbl_block_native");
         LblAspect.Text = _loc.T("lbl_aspect");
         LblFastBink.Text = _loc.T("lbl_fast_bink");
         LblScanlines.Text = _loc.T("lbl_scanlines");
@@ -175,6 +178,20 @@ public partial class MainWindow : Window
 
         SldBrightness.Value = Math.Clamp(_cfg.TvBrightness, 80, 130);
         TxtBrightnessVal.Text = $"{(int)SldBrightness.Value}%";
+
+        CmbTvStabilizer.Items.Clear();
+        CmbTvStabilizer.Items.Add(_loc.T("stab_off"));
+        CmbTvStabilizer.Items.Add(_loc.T("stab_20"));
+        CmbTvStabilizer.Items.Add(_loc.T("stab_25"));
+        CmbTvStabilizer.Items.Add(_loc.T("stab_30"));
+        CmbTvStabilizer.SelectedIndex = _cfg.TvFpsStabilizer switch
+        {
+            0 => 0,
+            20 => 1,
+            25 => 2,
+            _ => 3
+        };
+        ChkBlockNative.IsChecked = _cfg.BlockNativeTvGames != 0;
         ChkFastBink.IsChecked = _cfg.FastBinkPath != 0;
         ChkScanlines.IsChecked = _cfg.Scanlines != 0;
 
@@ -204,6 +221,14 @@ public partial class MainWindow : Window
         };
         _cfg.KeepAspect = CmbAspect.SelectedIndex == 1 ? 1 : 0;
         _cfg.TvBrightness = (int)SldBrightness.Value;
+        _cfg.TvFpsStabilizer = CmbTvStabilizer.SelectedIndex switch
+        {
+            0 => 0,
+            1 => 20,
+            2 => 25,
+            _ => 30
+        };
+        _cfg.BlockNativeTvGames = ChkBlockNative.IsChecked == true ? 1 : 0;
         _cfg.FastBinkPath = ChkFastBink.IsChecked == true ? 1 : 0;
         _cfg.Scanlines = ChkScanlines.IsChecked == true ? 1 : 0;
     }
@@ -442,8 +467,14 @@ public partial class MainWindow : Window
             });
 
             var pills = new WrapPanel();
+            string kindLabel = kind switch
+            {
+                ProxyKind.DirectX8_x86 => "DX8 (32-bit)",
+                ProxyKind.WindowCapture => "Window / Browser",
+                _ => "DX11 (64-bit)"
+            };
             pills.Children.Add(MakePill(
-                kind == ProxyKind.DirectX8_x86 ? "DX8 (32-bit)" : "DX11 (64-bit)",
+                kindLabel,
                 Color.FromRgb(0x16, 0x26, 0x3D), Color.FromRgb(0x38, 0xBD, 0xF8), Color.FromRgb(0x7D, 0xD3, 0xFC)));
 
             if (!exists)
@@ -717,7 +748,10 @@ public partial class MainWindow : Window
             var item = ModManagerService.CreateGameItemFromExe(exe);
             _cfg.Games.Add(item);
             _cfg.ActiveGameIdx = _cfg.Games.Count - 1;
-            if (_mgr.HasCompiledBinaries) _mgr.InstallProxyForGame(item);
+            if (_mgr.HasCompiledBinaries)
+            {
+                try { _mgr.InstallProxyForGame(item); } catch { }
+            }
         }
 
         SaveConfigIfValid();
@@ -847,7 +881,8 @@ public partial class MainWindow : Window
         TxtEditSub.Text = autoItem.Subtitle;
         TxtEditExe.Text = autoItem.ExePath;
         TxtEditArgs.Text = autoItem.Arguments;
-        CmbEditEngine.SelectedIndex = autoItem.ProxyKind == ProxyKind.DirectX8_x86 ? 0 : 1;
+        CmbEditEngine.SelectedIndex = autoItem.ProxyKind == ProxyKind.DirectX8_x86 ? 0
+            : (autoItem.ProxyKind == ProxyKind.WindowCapture ? 2 : 1);
         PanelGameEditor.Visibility = Visibility.Visible;
     }
 
@@ -861,7 +896,8 @@ public partial class MainWindow : Window
         TxtEditExe.Text = g.ExePath;
         TxtEditArgs.Text = g.Arguments;
         var kind = g.ProxyKind == ProxyKind.Auto ? ModManagerService.DetectProxyKind(g.ExePath) : g.ProxyKind;
-        CmbEditEngine.SelectedIndex = kind == ProxyKind.DirectX8_x86 ? 0 : 1;
+        CmbEditEngine.SelectedIndex = kind == ProxyKind.DirectX8_x86 ? 0
+            : (kind == ProxyKind.WindowCapture ? 2 : 1);
         PanelGameEditor.Visibility = Visibility.Visible;
     }
 
@@ -874,7 +910,8 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(TxtEditName.Text)) TxtEditName.Text = auto.Name;
         if (string.IsNullOrWhiteSpace(TxtEditSub.Text)) TxtEditSub.Text = auto.Subtitle;
         if (string.IsNullOrWhiteSpace(TxtEditArgs.Text)) TxtEditArgs.Text = auto.Arguments;
-        CmbEditEngine.SelectedIndex = auto.ProxyKind == ProxyKind.DirectX8_x86 ? 0 : 1;
+        CmbEditEngine.SelectedIndex = auto.ProxyKind == ProxyKind.DirectX8_x86 ? 0
+            : (auto.ProxyKind == ProxyKind.WindowCapture ? 2 : 1);
     }
 
     private void BtnEditCancel_Click(object sender, RoutedEventArgs e)
@@ -893,7 +930,12 @@ public partial class MainWindow : Window
             Subtitle = TxtEditSub.Text.Trim(),
             ExePath = exe,
             Arguments = TxtEditArgs.Text.Trim(),
-            ProxyKind = CmbEditEngine.SelectedIndex == 0 ? ProxyKind.DirectX8_x86 : ProxyKind.DirectX11_x64
+            ProxyKind = CmbEditEngine.SelectedIndex switch
+            {
+                0 => ProxyKind.DirectX8_x86,
+                2 => ProxyKind.WindowCapture,
+                _ => ProxyKind.DirectX11_x64
+            }
         };
 
         if (_editingGameIndex < 0)
@@ -943,7 +985,10 @@ public partial class MainWindow : Window
         {
             foreach (var g in _cfg.Games)
             {
-                if (g.ExeExists) _mgr.InstallProxyForGame(g);
+                if (g.ExeExists)
+                {
+                    try { _mgr.InstallProxyForGame(g); } catch { }
+                }
             }
             RebuildGameCards();
             ShowToast(_loc.T("msg_proxies_synced"));
@@ -1012,11 +1057,11 @@ public partial class MainWindow : Window
     private void BtnResetKeys_Click(object sender, RoutedEventArgs e)
     {
         _rebindSlot = -1;
-        _cfg.KeyToggleVc = 117;   // F6
-        _cfg.KeyMenu = 118;       // F7
-        _cfg.KeyMode3d = 119;     // F8
-        _cfg.KeyStopVc = 120;     // F9
-        _cfg.KeyFullscreen = 122; // F11
+        _cfg.KeyToggleVc = 36;    // Home
+        _cfg.KeyMenu = 123;       // F12
+        _cfg.KeyMode3d = 34;      // PgDn
+        _cfg.KeyStopVc = 35;      // End
+        _cfg.KeyFullscreen = 33;  // PgUp
         RefreshKeyButtons();
         SaveConfigIfValid();
         ShowToast(_loc.T("msg_saved_ok"));

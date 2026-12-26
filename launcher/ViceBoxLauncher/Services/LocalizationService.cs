@@ -126,6 +126,13 @@ public class LocalizationService
         ["msg_max_games"] = ("Достигнут лимит: максимум 8 игр в консоли.", "Limit reached: maximum 8 games on console."),
         ["msg_game_saved"] = ("Игра сохранена! Не забудьте нажать «Установить / Применить».", "Game saved! Click \"Install / Apply Changes\" to update config."),
         ["dlg_confirm_title"] = ("Подтверждение", "Confirmation"),
+        ["lbl_tv_stabilizer"] = ("Авто-стабилизатор FPS у ТВ", "Smart TV FPS Stabilizer"),
+        ["lbl_block_native"] = ("Блокировать встроенные игры ТВ GTA VI", "Block GTA VI built-in TV games"),
+        ["engine_window"] = ("Окно / Браузер (без DLL, Chrome и др.)", "Window / Browser (No DLL, Chrome etc.)"),
+        ["stab_off"] = ("Выкл (как в раннере)", "Off (use runner FPS)"),
+        ["stab_20"] = ("20 FPS у ТВ (макс. стабильность)", "20 FPS at TV (max stability)"),
+        ["stab_25"] = ("25 FPS у ТВ (рекомендуется)", "25 FPS at TV (recommended)"),
+        ["stab_30"] = ("30 FPS у ТВ (плавно)", "30 FPS at TV (smooth)"),
     };
 
     public void SetLanguage(string lang)

@@ -1,15 +1,12 @@
 #include <windows.h>
+#include <mmsystem.h>
+#include <emmintrin.h>
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../common/vc_ipc.h"
-
-extern "C" {
-UINT WINAPI timeBeginPeriod(UINT uPeriod);
-UINT WINAPI timeEndPeriod(UINT uPeriod);
-}
 
 namespace {
 
@@ -123,7 +120,9 @@ PFN_Reset g_orig_Reset = nullptr;
 PFN_Present g_orig_Present = nullptr;
 
 IDirect3DDevice8* g_vc_device = nullptr;
-IDirect3DSurface8* g_staging = nullptr;
+IDirect3DSurface8* g_staging[2] = { nullptr, nullptr };
+bool g_staging_ready[2] = { false, false };
+int g_staging_idx = 0;
 UINT g_staging_w = 0;
 UINT g_staging_h = 0;
 DWORD g_staging_fmt = 0;
@@ -587,11 +586,15 @@ void fixup_present_params(IDirect3D8* d3d, D3DPRESENT_PARAMETERS8* pp) {
 }
 
 void release_staging() {
-    if (g_staging) {
-        void** vtbl = *reinterpret_cast<void***>(g_staging);
-        reinterpret_cast<PFN_Release>(vtbl[2])(g_staging);
-        g_staging = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        if (g_staging[i]) {
+            void** vtbl = *reinterpret_cast<void***>(g_staging[i]);
+            reinterpret_cast<PFN_Release>(vtbl[2])(g_staging[i]);
+            g_staging[i] = nullptr;
+        }
+        g_staging_ready[i] = false;
     }
+    g_staging_idx = 0;
     g_staging_w = 0;
     g_staging_h = 0;
     g_staging_fmt = 0;
@@ -599,10 +602,21 @@ void release_staging() {
 
 void convert_surface_to_rgba(const uint8_t* src, INT pitch, DWORD fmt, UINT w, UINT h, uint8_t* dst) {
     if (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8R8G8B8) {
+        const __m128i vMaskG  = _mm_set1_epi32(0x0000FF00);
+        const __m128i vMaskRB = _mm_set1_epi32(0x00FF00FF);
+        const __m128i vAlpha  = _mm_set1_epi32(static_cast<int>(0xFF000000u));
         for (UINT y = 0; y < h; ++y) {
             const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src + static_cast<ptrdiff_t>(y) * pitch);
             uint32_t* d32 = reinterpret_cast<uint32_t*>(dst + y * w * 4u);
-            for (UINT x = 0; x < w; ++x) {
+            UINT x = 0;
+            for (; x + 4u <= w; x += 4u) {
+                __m128i p  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s32 + x));
+                __m128i rb = _mm_and_si128(p, vMaskRB);
+                __m128i sw = _mm_or_si128(_mm_slli_epi32(rb, 16), _mm_srli_epi32(rb, 16));
+                __m128i out = _mm_or_si128(_mm_or_si128(_mm_and_si128(sw, vMaskRB), _mm_and_si128(p, vMaskG)), vAlpha);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d32 + x), out);
+            }
+            for (; x < w; ++x) {
                 uint32_t p = s32[x];
                 d32[x] = ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | 0xFF000000u;
             }
@@ -665,21 +679,28 @@ void capture_frame(IDirect3DDevice8* dev) {
     uint32_t method = 0;
 
     IDirect3DSurface8* target = nullptr;
-    if (!g_staging || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
+    if (!g_staging[0] || !g_staging[1] || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
         release_staging();
-        HRESULT hr_ci = create_img(dev, desc.Width, desc.Height, desc.Format, &g_staging);
-        if (SUCCEEDED(hr_ci) && g_staging) {
+        HRESULT hr0 = create_img(dev, desc.Width, desc.Height, desc.Format, &g_staging[0]);
+        HRESULT hr1 = create_img(dev, desc.Width, desc.Height, desc.Format, &g_staging[1]);
+        if (SUCCEEDED(hr0) && g_staging[0]) {
             g_staging_w = desc.Width;
             g_staging_h = desc.Height;
             g_staging_fmt = desc.Format;
+            if (FAILED(hr1)) g_staging[1] = nullptr;
         }
     }
 
-    if (g_staging) {
-        HRESULT hr_cp = copy_rects(dev, bb, nullptr, 0, g_staging, nullptr);
+    if (g_staging[0]) {
+        int wr = (g_staging[1] != nullptr) ? (g_staging_idx & 1) : 0;
+        int rd = (g_staging[1] != nullptr) ? (wr ^ 1) : 0;
+        HRESULT hr_cp = copy_rects(dev, bb, nullptr, 0, g_staging[wr], nullptr);
         if (SUCCEEDED(hr_cp)) {
-            target = g_staging;
+            g_staging_ready[wr] = true;
+            // Read previous frame's already-DMA'd staging surface (ZERO GPU pipeline stall!)
+            target = g_staging_ready[rd] ? g_staging[rd] : g_staging[wr];
             method = 1;
+            g_staging_idx = rd;
         }
     }
     if (!target) {
@@ -727,7 +748,7 @@ ULONG WINAPI hook_DeviceRelease(IDirect3DDevice8* self) {
     if (self == g_vc_device) {
         EnterCriticalSection(&g_lock);
         // Check refcount after AddRef/Release trick or simply release staging before final drop
-        if (g_staging) {
+        if (g_staging[0] || g_staging[1]) {
             void** vtbl = *reinterpret_cast<void***>(self);
             ULONG rc = reinterpret_cast<PFN_AddRef>(vtbl[1])(self);
             // If rc == 2, then self is at refcount 1 before this Release

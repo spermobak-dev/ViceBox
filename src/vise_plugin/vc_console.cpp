@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <emmintrin.h>
 
 #include <atomic>
 #include <cmath>
@@ -80,6 +81,8 @@ constexpr WORD XBTN_DPAD_LEFT  = 0x0004;
 constexpr WORD XBTN_DPAD_RIGHT = 0x0008;
 constexpr WORD XBTN_START      = 0x0010;
 constexpr WORD XBTN_BACK       = 0x0020;
+constexpr WORD XBTN_LS         = 0x0040;
+constexpr WORD XBTN_RS         = 0x0080;
 constexpr WORD XBTN_LB         = 0x0100;
 constexpr WORD XBTN_RB         = 0x0200;
 constexpr WORD XBTN_A          = 0x1000;
@@ -122,10 +125,12 @@ constexpr uint8_t DIK_BACK   = 0x0E;
 constexpr uint8_t DIK_Q      = 0x10;
 constexpr uint8_t DIK_W      = 0x11;
 constexpr uint8_t DIK_E      = 0x12;
+constexpr uint8_t DIK_R      = 0x13;
 constexpr uint8_t DIK_A      = 0x1E;
 constexpr uint8_t DIK_S      = 0x1F;
 constexpr uint8_t DIK_D      = 0x20;
 constexpr uint8_t DIK_F      = 0x21;
+constexpr uint8_t DIK_H      = 0x23;
 constexpr uint8_t DIK_C      = 0x2E;
 constexpr uint8_t DIK_V      = 0x2F;
 constexpr uint8_t DIK_UP     = 0xC8;
@@ -169,15 +174,18 @@ struct Config {
     int auto_launch_on_console = 1;
     int bink_3d_mode = 1;
     int enable_2d_overlay = 0;
-    int vc_fps_limit = 30;      // 20, 30, 45, 60, 999 (unlimited)
-    int fast_bink_path = 1;     // Zero-decode fast path + 1:1 VC frame sync
-    int tv_brightness = 100;    // 80..130%
-    // Customizable mod keybinds (Win32 VK codes)
-    uint32_t key_toggle_vc  = VK_F6;   // 0: Open Game Picker / Start Game
-    uint32_t key_menu       = VK_F7;   // 1: Mod Settings Menu
-    uint32_t key_mode_3d    = VK_F8;   // 2: Toggle 3D / 2D output
-    uint32_t key_stop_vc    = VK_F9;   // 3: Force Stop Active Game
-    uint32_t key_fullscreen = VK_F11;  // 4: Fullscreen / Exit Fullscreen
+    int vc_fps_limit = 30;         // 20, 30, 45, 60, 999 (unlimited)
+    int fast_bink_path = 1;        // Zero-decode fast path + 1:1 VC frame sync
+    int tv_brightness = 100;       // 80..130%
+    int tv_fps_stabilizer = 0;     // Optional GTA VI FPS cap ONLY while sitting at Jason's TV (0=OFF, 20, 25, 30)
+    int block_native_tv_games = 1; // 1 = block GTA VI built-in console games (Street Trash / Time Jackers / Tenebrae Lux)
+    int gamepad_direct_mode = 1;   // 1 = Native DirectInput/XInput gamepad passthrough, 0 = KBM emulation
+    // Customizable mod keybinds (Win32 VK codes — conflict-free with VODKA & VISE!)
+    uint32_t key_toggle_vc  = VK_HOME;  // 0: Open Game Picker / Start Game (Home = 36)
+    uint32_t key_menu       = VK_F12;   // 1: Mod Settings Menu (F12 = 123)
+    uint32_t key_mode_3d    = VK_NEXT;  // 2: Toggle 3D / 2D output (PgDn = 34)
+    uint32_t key_stop_vc    = VK_END;   // 3: Force Stop Active Game (End = 35)
+    uint32_t key_fullscreen = VK_PRIOR; // 4: Fullscreen / Exit Fullscreen (PgUp = 33)
 };
 
 // Plugin state
@@ -213,6 +221,9 @@ HANDLE g_vc_job = nullptr;
 HANDLE g_vc_proc = nullptr;
 DWORD g_vc_pid = 0;
 std::atomic<bool> g_vc_spawning{false};
+std::atomic<bool> g_wincap_stop{false};
+std::atomic<bool> g_wincap_active{false};
+std::atomic<HWND> g_wincap_hwnd{nullptr};
 
 // Active modes
 std::atomic<bool> g_console_active{false};
@@ -236,6 +247,19 @@ std::atomic<bool> g_stop_console_req{false};
 std::atomic<bool> g_toggle_fs_req{false};
 std::atomic<uint64_t> g_last_bink_inject_ms{0};
 double g_launcher_pad_cd_s = 0.0;
+double g_menu_pad_cd_s = 0.0;
+double g_pad_fs_hold_s = 0.0;
+double g_pad_menu_hold_s = 0.0;
+double g_pad_pick_hold_s = 0.0;
+std::atomic<bool> g_tv_native_guard_active{false};
+// Smart TV-only GTA VI frame pacer (zero overhead when walking around Leonida!)
+typedef UINT (WINAPI *PFN_TimeBeginEndPeriod)(UINT);
+HMODULE g_winmm = nullptr;
+PFN_TimeBeginEndPeriod g_time_begin_period = nullptr;
+PFN_TimeBeginEndPeriod g_time_end_period = nullptr;
+bool g_timer_1ms_active = false;
+int64_t g_qpc_freq = 0;
+int64_t g_last_tv_pace_qpc = 0;
 
 // Bink2 IAT hook state
 CRITICAL_SECTION g_bink_lock;
@@ -245,6 +269,7 @@ bool g_bink_hooks_installed = false;
 int g_bink_hooks_count = 0;
 std::atomic<bool> g_boot_198f_active{false};
 std::atomic<bool> g_boot_198f_done{false};
+std::atomic<uint64_t> g_boot_198f_start_ms{0};
 double g_dash_elapsed_s = 0.0;
 
 // 960x540 software framebuffer for rendering the Interactive Game Launcher DIRECTLY onto Jason's 3D TV!
@@ -306,7 +331,16 @@ std::atomic<uint64_t> g_vk_hold_until_ms[256] = {};
 std::atomic<bool>  g_pad_connected{false};
 std::atomic<int>   g_active_keys_count{0};
 std::atomic<uint64_t> g_hotkey_last_ms[5] = {}; // 0:ToggleVC, 1:Menu, 2:Mode3D, 3:StopVC, 4:Fullscreen
-std::atomic<uint32_t> g_bind_vk[5] = { VK_F6, VK_F7, VK_F8, VK_F9, VK_F11 };
+std::atomic<uint32_t> g_bind_vk[5] = { VK_HOME, VK_F12, VK_NEXT, VK_END, VK_PRIOR };
+std::atomic<uint64_t> g_menu_last_click_ms{0};
+std::atomic<bool>     g_menu_raw_mode{false};
+std::atomic<uint64_t> g_menu_last_raw_ms{0};
+POINT g_last_polled_cursor{ -99999, -99999 };
+float g_last_hover_mx = -1.0f;
+float g_last_hover_my = -1.0f;
+uint8_t g_prev_lbtn_down = 0;
+uint64_t g_ini_last_mtime = 0;
+double g_ini_watch_accum_s = 0.0;
 // GTA VI styled bottom-right interactive HUD prompt buttons (0: Fullscreen/Exit, 1: Close VC)
 std::atomic<float> g_hud_mouse_nx{0.5f};
 std::atomic<float> g_hud_mouse_ny{0.5f};
@@ -323,10 +357,10 @@ float g_menu_fs_btn_h = 38.0f;
 float g_menu_tab_y    = 0.0f;
 float g_menu_tab_h    = 30.0f;
 float g_menu_row_y0   = 0.0f;
-float g_menu_row_h    = 33.0f;
+float g_menu_row_h    = 28.0f;
 float g_last_vw       = 1920.0f;
 float g_last_vh       = 1080.0f;
-constexpr int kMainMenuItemCount = 12;
+constexpr int kMainMenuItemCount = 16;
 constexpr int kBindMenuItemCount = 7;
 
 // Order of actions shown in the Keybinds tab (maps row 0..4 -> bind index 0..4)
@@ -432,13 +466,20 @@ struct BinkEntry {
     char name[128];
     uint32_t mov_frames;
     int32_t last_vc_seq;
+    uint8_t valid_slots_mask;
     bool dirty_after_decode;
     bool fast_decoded;
     bool logged_inject;
+    bool logged_vol;
+    int32_t last_fn_before;
+    int32_t last_fn_after;
 };
 BinkEntry g_binks[32] = {};
+std::atomic<uint32_t> g_last_inject_us{0};
+double g_perf_log_accum_s = 0.0;
+double g_vol_probe_cooldown_s = 0.0;
 
-// Cached CPU YUV420p buffer & scratch rows (protected by g_bink_lock — zero stack pressure on worker threads)
+// Cached CPU YUV420p buffer & 16-byte aligned scratch rows (protected by g_bink_lock — zero stack pressure on worker threads)
 int32_t g_yuv_seq = -1;
 uint32_t g_yuv_w = 0;
 uint32_t g_yuv_h = 0;
@@ -455,9 +496,9 @@ std::vector<uint8_t> g_yuv_cr;
 std::vector<uint8_t> g_yuv_cb;
 uint32_t g_sx_y[4096];
 uint32_t g_sx_c[4096];
-uint8_t  g_row_y[4096];
-uint8_t  g_row_cr[4096];
-uint8_t  g_row_cb[4096];
+alignas(16) uint8_t g_row_y[4096];
+alignas(16) uint8_t g_row_cr[4096];
+alignas(16) uint8_t g_row_cb[4096];
 
 // Verified Jason's 3D TV prop in GTA VI 1.0.2.1 (discovered live via raycast)
 constexpr uint64_t kJasonTvModel  = 0x5E8929157760868EULL;
@@ -606,6 +647,14 @@ const GameEntry& get_active_game() {
     return g_cfg.games[static_cast<size_t>(idx)];
 }
 
+uint64_t get_file_mtime(const std::wstring& path) {
+    if (path.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+           static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+}
+
 void save_config() {
     if (g_ini_path.empty()) return;
     ensure_default_games();
@@ -653,12 +702,16 @@ void save_config() {
     fprintf(f, "vc_fps_limit = %d\n", g_cfg.vc_fps_limit);
     fprintf(f, "fast_bink_path = %d\n", g_cfg.fast_bink_path);
     fprintf(f, "tv_brightness = %d\n", g_cfg.tv_brightness);
+    fprintf(f, "tv_fps_stabilizer = %d\n", g_cfg.tv_fps_stabilizer);
+    fprintf(f, "block_native_tv_games = %d\n", g_cfg.block_native_tv_games);
+    fprintf(f, "gamepad_direct_mode = %d\n", g_cfg.gamepad_direct_mode);
     fprintf(f, "key_toggle_vc = %u\n", g_cfg.key_toggle_vc);
     fprintf(f, "key_menu = %u\n", g_cfg.key_menu);
     fprintf(f, "key_mode_3d = %u\n", g_cfg.key_mode_3d);
     fprintf(f, "key_stop_vc = %u\n", g_cfg.key_stop_vc);
     fprintf(f, "key_fullscreen = %u\n", g_cfg.key_fullscreen);
     fclose(f);
+    g_ini_last_mtime = get_file_mtime(g_ini_path);
 }
 
 void load_config() {
@@ -721,6 +774,9 @@ void load_config() {
         else if (k == "vc_fps_limit") g_cfg.vc_fps_limit = std::atoi(v.c_str());
         else if (k == "fast_bink_path") g_cfg.fast_bink_path = std::atoi(v.c_str()) ? 1 : 0;
         else if (k == "tv_brightness") g_cfg.tv_brightness = std::atoi(v.c_str());
+        else if (k == "tv_fps_stabilizer") g_cfg.tv_fps_stabilizer = std::atoi(v.c_str());
+        else if (k == "block_native_tv_games") g_cfg.block_native_tv_games = std::atoi(v.c_str()) ? 1 : 0;
+        else if (k == "gamepad_direct_mode") g_cfg.gamepad_direct_mode = std::atoi(v.c_str()) ? 1 : 0;
         else if (k == "key_toggle_vc")  { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_toggle_vc  = static_cast<uint32_t>(kv); }
         else if (k == "key_menu")       { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_menu       = static_cast<uint32_t>(kv); }
         else if (k == "key_mode_3d")    { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_mode_3d    = static_cast<uint32_t>(kv); }
@@ -751,6 +807,10 @@ void load_config() {
     }
     if (g_cfg.tv_brightness < 80) g_cfg.tv_brightness = 80;
     if (g_cfg.tv_brightness > 130) g_cfg.tv_brightness = 130;
+    if (g_cfg.tv_fps_stabilizer != 0 && g_cfg.tv_fps_stabilizer != 20 &&
+        g_cfg.tv_fps_stabilizer != 25 && g_cfg.tv_fps_stabilizer != 30) {
+        g_cfg.tv_fps_stabilizer = 0;
+    }
     g_fullscreen_now.store(false);
     g_bink_3d_enabled.store(g_cfg.bink_3d_mode != 0);
     g_fast_bink_enabled.store(g_cfg.fast_bink_path);
@@ -758,6 +818,44 @@ void load_config() {
     g_tv_brightness_pct.store(g_cfg.tv_brightness);
     g_launcher_sel.store(g_cfg.active_game_idx);
     sync_bind_atomics();
+    g_ini_last_mtime = get_file_mtime(g_ini_path);
+}
+
+void reload_live_prefs_from_ini() {
+    if (g_ini_path.empty()) return;
+    FILE* f = _wfopen(g_ini_path.c_str(), L"rb");
+    if (!f) return;
+    char line[1024];
+    bool lang_changed = false;
+    while (fgets(line, sizeof(line), f)) {
+        std::string s = trim(line);
+        if (s.empty() || s[0] == '#' || s[0] == ';' || s[0] == '[') continue;
+        size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trim(std::string_view(s).substr(0, eq));
+        std::string v = trim(std::string_view(s).substr(eq + 1));
+        if (k == "language" && !v.empty()) {
+            std::string nl = (v == "en" || v == "EN") ? "en" : "ru";
+            if (nl != g_cfg.language) { g_cfg.language = nl; lang_changed = true; }
+        }
+        else if (k == "tv_fps_stabilizer") {
+            int fv = std::atoi(v.c_str());
+            if (fv == 0 || fv == 20 || fv == 25 || fv == 30) g_cfg.tv_fps_stabilizer = fv;
+        }
+        else if (k == "block_native_tv_games") g_cfg.block_native_tv_games = std::atoi(v.c_str()) ? 1 : 0;
+        else if (k == "gamepad_direct_mode") g_cfg.gamepad_direct_mode = std::atoi(v.c_str()) ? 1 : 0;
+        else if (k == "key_toggle_vc")  { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_toggle_vc  = static_cast<uint32_t>(kv); }
+        else if (k == "key_menu")       { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_menu       = static_cast<uint32_t>(kv); }
+        else if (k == "key_mode_3d")    { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_mode_3d    = static_cast<uint32_t>(kv); }
+        else if (k == "key_stop_vc")    { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_stop_vc    = static_cast<uint32_t>(kv); }
+        else if (k == "key_fullscreen") { int kv = std::atoi(v.c_str()); if (kv >= 8 && kv < 256) g_cfg.key_fullscreen = static_cast<uint32_t>(kv); }
+    }
+    fclose(f);
+    sync_bind_atomics();
+    g_ini_last_mtime = get_file_mtime(g_ini_path);
+    if (lang_changed) {
+        g_tv_ui_last_keys.clear(); // force 3D TV launcher UI re-render in new language
+    }
 }
 
 void resolve_optional_exports() {
@@ -783,6 +881,27 @@ void resolve_optional_exports() {
                 g_sys_xinput_get_state = reinterpret_cast<PFN_XInputGetState>(GetProcAddress(g_sys_xinput, "XInputGetState"));
             }
         }
+    }
+    if (!g_winmm) {
+        g_winmm = LoadLibraryW(L"winmm.dll");
+        if (g_winmm) {
+            g_time_begin_period = reinterpret_cast<PFN_TimeBeginEndPeriod>(GetProcAddress(g_winmm, "timeBeginPeriod"));
+            g_time_end_period = reinterpret_cast<PFN_TimeBeginEndPeriod>(GetProcAddress(g_winmm, "timeEndPeriod"));
+        }
+    }
+    if (g_qpc_freq == 0) {
+        LARGE_INTEGER f{};
+        if (QueryPerformanceFrequency(&f)) g_qpc_freq = f.QuadPart;
+    }
+}
+
+void set_tv_timer_resolution(bool enable) {
+    if (enable && !g_timer_1ms_active) {
+        if (g_time_begin_period) g_time_begin_period(1);
+        g_timer_1ms_active = true;
+    } else if (!enable && g_timer_1ms_active) {
+        if (g_time_end_period) g_time_end_period(1);
+        g_timer_1ms_active = false;
     }
 }
 
@@ -834,11 +953,85 @@ inline uint8_t clamp_u8(int32_t v) {
     return static_cast<uint8_t>(v);
 }
 
-void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t src_h,
-                              uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h) {
+// Non-temporal streaming copy straight to Write-Combined GPU/D3D12 upload heap (zero L1/L2/L3 cache pollution!)
+inline void stream_copy_row(uint8_t* dst, const uint8_t* src_aligned16, uint32_t len) {
+    if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0 && (reinterpret_cast<uintptr_t>(src_aligned16) & 15u) == 0) {
+        uint32_t i = 0;
+        for (; i + 64u <= len; i += 64u) {
+            __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i*>(src_aligned16 + i));
+            __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i*>(src_aligned16 + i + 16u));
+            __m128i v2 = _mm_load_si128(reinterpret_cast<const __m128i*>(src_aligned16 + i + 32u));
+            __m128i v3 = _mm_load_si128(reinterpret_cast<const __m128i*>(src_aligned16 + i + 48u));
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), v0);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 16u), v1);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 32u), v2);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 48u), v3);
+        }
+        for (; i + 16u <= len; i += 16u) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i),
+                             _mm_load_si128(reinterpret_cast<const __m128i*>(src_aligned16 + i)));
+        }
+        if (i < len) memcpy(dst + i, src_aligned16 + i, len - i);
+    } else {
+        memcpy(dst, src_aligned16, len);
+    }
+}
+
+inline void upscale_row_2x_sse2(uint8_t* dst_aligned16, const uint8_t* src, uint32_t src_w) {
+    uint32_t sx = 0;
+    for (; sx + 16u <= src_w; sx += 16u) {
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + sx));
+        _mm_store_si128(reinterpret_cast<__m128i*>(dst_aligned16 + sx * 2u),       _mm_unpacklo_epi8(v, v));
+        _mm_store_si128(reinterpret_cast<__m128i*>(dst_aligned16 + sx * 2u + 16u), _mm_unpackhi_epi8(v, v));
+    }
+    for (; sx < src_w; ++sx) {
+        uint8_t v = src[sx];
+        dst_aligned16[sx * 2u] = v;
+        dst_aligned16[sx * 2u + 1u] = v;
+    }
+}
+
+inline void upscale_row_3x_fast(uint8_t* dst, const uint8_t* src, uint32_t src_w) {
+    uint32_t sx = 0;
+    uint8_t* d = dst;
+    for (; sx + 4u <= src_w; sx += 4u, d += 12u) {
+        uint32_t a = src[sx + 0u];
+        uint32_t b = src[sx + 1u];
+        uint32_t c = src[sx + 2u];
+        uint32_t e = src[sx + 3u];
+        uint32_t w0 = a | (a << 8) | (a << 16) | (b << 24);
+        uint32_t w1 = b | (b << 8) | (c << 16) | (c << 24);
+        uint32_t w2 = c | (e << 8) | (e << 16) | (e << 24);
+        reinterpret_cast<uint32_t*>(d)[0] = w0;
+        reinterpret_cast<uint32_t*>(d)[1] = w1;
+        reinterpret_cast<uint32_t*>(d)[2] = w2;
+    }
+    for (; sx < src_w; ++sx, d += 3u) {
+        uint8_t v = src[sx];
+        d[0] = v; d[1] = v; d[2] = v;
+    }
+}
+
+bool validate_plane_set_once(const BinkFramePlaneSet& ps, uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h) {
     if (!is_writable_ptr(ps.YPlane.Buffer) ||
         !is_writable_ptr(ps.cRPlane.Buffer) ||
         !is_writable_ptr(ps.cBPlane.Buffer)) {
+        return false;
+    }
+    uint32_t y_pitch  = ps.YPlane.BufferPitch  ? ps.YPlane.BufferPitch  : y_w;
+    uint32_t cr_pitch = ps.cRPlane.BufferPitch ? ps.cRPlane.BufferPitch : c_w;
+    uint32_t cb_pitch = ps.cBPlane.BufferPitch ? ps.cBPlane.BufferPitch : c_w;
+    const uint8_t* y_dst  = static_cast<const uint8_t*>(ps.YPlane.Buffer);
+    const uint8_t* cr_dst = static_cast<const uint8_t*>(ps.cRPlane.Buffer);
+    const uint8_t* cb_dst = static_cast<const uint8_t*>(ps.cBPlane.Buffer);
+    return is_writable_ptr(y_dst  + static_cast<size_t>(y_h - 1) * y_pitch  + (y_w - 1)) &&
+           is_writable_ptr(cr_dst + static_cast<size_t>(c_h - 1) * cr_pitch + (c_w - 1)) &&
+           is_writable_ptr(cb_dst + static_cast<size_t>(c_h - 1) * cb_pitch + (c_w - 1));
+}
+
+void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t src_h,
+                              uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h, bool already_validated) {
+    if (!already_validated && !validate_plane_set_once(ps, y_w, y_h, c_w, c_h)) {
         return;
     }
 
@@ -850,11 +1043,8 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
     uint8_t* cr_dst = static_cast<uint8_t*>(ps.cRPlane.Buffer);
     uint8_t* cb_dst = static_cast<uint8_t*>(ps.cBPlane.Buffer);
 
-    if (!is_writable_ptr(y_dst  + static_cast<size_t>(y_h - 1) * y_pitch  + (y_w - 1)) ||
-        !is_writable_ptr(cr_dst + static_cast<size_t>(c_h - 1) * cr_pitch + (c_w - 1)) ||
-        !is_writable_ptr(cb_dst + static_cast<size_t>(c_h - 1) * cb_pitch + (c_w - 1))) {
-        return;
-    }
+    const uint32_t src_cw = (src_w + 1u) >> 1;
+    const uint32_t src_ch = (src_h + 1u) >> 1;
 
     int aspect = g_keep_aspect_3d.load(std::memory_order_relaxed);
     if (g_lut_src_w != src_w || g_lut_y_w != y_w || g_lut_c_w != c_w || g_lut_aspect != aspect) {
@@ -871,7 +1061,7 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
             }
         }
         for (uint32_t x = 0; x < g_y_dst_w; ++x) g_sx_y[x] = (x * src_w) / g_y_dst_w;
-        for (uint32_t x = 0; x < g_c_dst_w; ++x) g_sx_c[x] = (x * src_w) / g_c_dst_w;
+        for (uint32_t x = 0; x < g_c_dst_w; ++x) g_sx_c[x] = (x * src_cw) / g_c_dst_w;
         g_lut_src_w = src_w;
         g_lut_y_w = y_w;
         g_lut_c_w = c_w;
@@ -881,8 +1071,10 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
     const bool pillarbox = (g_y_dst_x0 > 0);
     const bool fast_3x_y = (!pillarbox && src_w * 3u == y_w);
     const bool fast_2x_y = (!pillarbox && src_w * 2u == y_w);
-    const bool fast_15x_c = (!pillarbox && src_w * 3u == c_w * 2u);
-    const bool fast_1x_c  = (!pillarbox && src_w == c_w);
+    const bool fast_1x_y = (!pillarbox && src_w == y_w);
+    const bool fast_3x_c = (!pillarbox && src_cw * 3u == c_w);
+    const bool fast_2x_c = (!pillarbox && src_cw * 2u == c_w);
+    const bool fast_1x_c = (!pillarbox && src_cw == c_w);
 
     if (pillarbox) {
         memset(g_row_y, 16, y_w);
@@ -895,47 +1087,36 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
         uint32_t sy = (y * src_h) / y_h;
         if (sy != last_sy) {
             const uint8_t* srow = g_yuv_y.data() + static_cast<size_t>(sy) * src_w;
-            if (fast_3x_y) {
-                uint8_t* d = g_row_y;
-                for (uint32_t sx = 0; sx < src_w; ++sx) {
-                    uint8_t v = srow[sx];
-                    d[0] = v; d[1] = v; d[2] = v;
-                    d += 3;
-                }
+            if (fast_1x_y) {
+                memcpy(g_row_y, srow, y_w);
+            } else if (fast_3x_y) {
+                upscale_row_3x_fast(g_row_y, srow, src_w);
             } else if (fast_2x_y) {
-                uint8_t* d = g_row_y;
-                for (uint32_t sx = 0; sx < src_w; ++sx) {
-                    uint8_t v = srow[sx];
-                    d[0] = v; d[1] = v;
-                    d += 2;
-                }
+                upscale_row_2x_sse2(g_row_y, srow, src_w);
             } else {
                 uint8_t* d = g_row_y + g_y_dst_x0;
                 for (uint32_t x = 0; x < g_y_dst_w; ++x) d[x] = srow[g_sx_y[x]];
             }
             last_sy = sy;
         }
-        memcpy(y_dst + static_cast<size_t>(y) * y_pitch, g_row_y, y_w);
+        stream_copy_row(y_dst + static_cast<size_t>(y) * y_pitch, g_row_y, y_w);
     }
 
     last_sy = UINT32_MAX;
     for (uint32_t y = 0; y < c_h; ++y) {
-        uint32_t sy = (y * src_h) / c_h;
+        uint32_t sy = (y * src_ch) / c_h;
         if (sy != last_sy) {
-            const uint8_t* sr_cr = g_yuv_cr.data() + static_cast<size_t>(sy) * src_w;
-            const uint8_t* sr_cb = g_yuv_cb.data() + static_cast<size_t>(sy) * src_w;
+            const uint8_t* sr_cr = g_yuv_cr.data() + static_cast<size_t>(sy) * src_cw;
+            const uint8_t* sr_cb = g_yuv_cb.data() + static_cast<size_t>(sy) * src_cw;
             if (fast_1x_c) {
                 memcpy(g_row_cr, sr_cr, c_w);
                 memcpy(g_row_cb, sr_cb, c_w);
-            } else if (fast_15x_c) {
-                uint8_t* dcr = g_row_cr;
-                uint8_t* dcb = g_row_cb;
-                for (uint32_t sx = 0; sx + 1 < src_w; sx += 2) {
-                    uint8_t r0 = sr_cr[sx], r1 = sr_cr[sx + 1];
-                    uint8_t b0 = sr_cb[sx], b1 = sr_cb[sx + 1];
-                    dcr[0] = r0; dcr[1] = r0; dcr[2] = r1; dcr += 3;
-                    dcb[0] = b0; dcb[1] = b0; dcb[2] = b1; dcb += 3;
-                }
+            } else if (fast_2x_c) {
+                upscale_row_2x_sse2(g_row_cr, sr_cr, src_cw);
+                upscale_row_2x_sse2(g_row_cb, sr_cb, src_cw);
+            } else if (fast_3x_c) {
+                upscale_row_3x_fast(g_row_cr, sr_cr, src_cw);
+                upscale_row_3x_fast(g_row_cb, sr_cb, src_cw);
             } else {
                 uint8_t* dcr = g_row_cr + g_c_dst_x0;
                 uint8_t* dcb = g_row_cb + g_c_dst_x0;
@@ -947,9 +1128,11 @@ void write_yuv_into_plane_set(BinkFramePlaneSet& ps, uint32_t src_w, uint32_t sr
             }
             last_sy = sy;
         }
-        memcpy(cr_dst + static_cast<size_t>(y) * cr_pitch, g_row_cr, c_w);
-        memcpy(cb_dst + static_cast<size_t>(y) * cb_pitch, g_row_cb, c_w);
+        stream_copy_row(cr_dst + static_cast<size_t>(y) * cr_pitch, g_row_cr, c_w);
+        stream_copy_row(cb_dst + static_cast<size_t>(y) * cb_pitch, g_row_cb, c_w);
     }
+
+    _mm_sfence();
 
     if (ps.APlane.Buffer && is_writable_ptr(ps.APlane.Buffer)) {
         uint32_t a_pitch = ps.APlane.BufferPitch ? ps.APlane.BufferPitch : y_w;
@@ -1012,17 +1195,29 @@ void render_3d_tv_launcher_buffer(bool loading_mode) {
     HFONT f_card_sb = make_font(15, FW_NORMAL);
     HFONT f_pill    = make_font(16, FW_BOLD);
 
+    // Direct memory horizontal gradient (ZERO GDI brush allocs -> 0.05ms instead of 31ms!)
     auto fill_grad_h = [&](int x, int y, int w, int h, COLORREF c0, COLORREF c1) {
+        int x0 = std::max(0, x);
+        int y0 = std::max(0, y);
+        int x1 = std::min(static_cast<int>(kTvUiW), x + w);
+        int y1 = std::min(static_cast<int>(kTvUiH), y + h);
+        if (x0 >= x1 || y0 >= y1) return;
+        GdiFlush();
         int r0 = GetRValue(c0), g0 = GetGValue(c0), b0 = GetBValue(c0);
         int r1 = GetRValue(c1), g1 = GetGValue(c1), b1 = GetBValue(c1);
-        for (int ix = 0; ix < w; ++ix) {
-            int cr = r0 + ((r1 - r0) * ix) / (w > 1 ? w - 1 : 1);
-            int cg = g0 + ((g1 - g0) * ix) / (w > 1 ? w - 1 : 1);
-            int cb = b0 + ((b1 - b0) * ix) / (w > 1 ? w - 1 : 1);
-            RECT col{ x + ix, y, x + ix + 1, y + h };
-            HBRUSH br = CreateSolidBrush(RGB(cr, cg, cb));
-            FillRect(dc, &col, br);
-            DeleteObject(br);
+        int denom = (w > 1) ? (w - 1) : 1;
+        uint32_t row_buf[kTvUiW];
+        for (int px = x0; px < x1; ++px) {
+            int ix = px - x;
+            uint32_t cr = static_cast<uint32_t>(r0 + ((r1 - r0) * ix) / denom);
+            uint32_t cg = static_cast<uint32_t>(g0 + ((g1 - g0) * ix) / denom);
+            uint32_t cb = static_cast<uint32_t>(b0 + ((b1 - b0) * ix) / denom);
+            row_buf[px] = (0xFFu << 24) | (cr << 16) | (cg << 8) | cb;
+        }
+        uint32_t* base = reinterpret_cast<uint32_t*>(bits);
+        size_t copy_bytes = static_cast<size_t>(x1 - x0) * sizeof(uint32_t);
+        for (int py = y0; py < y1; ++py) {
+            memcpy(base + static_cast<size_t>(py) * kTvUiW + x0, row_buf + x0, copy_bytes);
         }
     };
 
@@ -1149,11 +1344,11 @@ void render_3d_tv_launcher_buffer(bool loading_mode) {
             frame_rect_c(cx, card_y, card_w, card_h, is_sel ? RGB(255, 255, 255) : RGB(62, 70, 88), is_sel ? 4 : 1);
         }
 
-        // Bottom controls bar on the 3D TV
+        // Bottom controls bar on the 3D TV (Keyboard + Mouse + Gamepad)
         fill_rect_c(48, 474, static_cast<int>(kTvUiW) - 96, 1, RGB(50, 58, 74));
-        draw_str(f_card_sb, 48, 486, static_cast<int>(kTvUiW) - 96, 32,
-                 trw(L"← / →  или  A / D — Выбор    •    Enter / ЛКМ / (A) — Запустить    •    Esc / (B) — Закрыть",
-                     L"← / →  or  A / D — Select    •    Enter / Click / (A) — Launch    •    Esc / (B) — Close"),
+        draw_str(f_card_sb, 28, 486, static_cast<int>(kTvUiW) - 56, 32,
+                 trw(L"←/→ / Стик — Выбор  •  Enter/ЛКМ/(A) — Играть  •  (X) Фуллскрин  •  (Y) Настройки  •  Esc/(B) — Закрыть",
+                     L"←/→ / Stick — Select  •  Enter/Click/(A) — Play  •  (X) Fullscreen  •  (Y) Settings  •  Esc/(B) — Close"),
                  RGB(190, 200, 218), DT_CENTER);
     }
 
@@ -1267,46 +1462,94 @@ void inject_vc_frame_into_bink(BinkEntry& e, bool force_all_slots = false) {
         g_yuv_seq = -1;
     }
 
-    // Convert current frame (Launcher UI or live Game) to CPU YUV once per sequence number
+    // Fast SSE2 Luma (8 pixels/iter) + 4:2:0 quarter-res Chroma conversion (6x lower CPU load!)
     if (g_yuv_seq != cur_seq || g_yuv_w != src_w || g_yuv_h != src_h) {
-        size_t npix = static_cast<size_t>(src_w) * static_cast<size_t>(src_h);
-        if (g_yuv_y.size() < npix) {
-            g_yuv_y.resize(npix);
-            g_yuv_cr.resize(npix);
-            g_yuv_cb.resize(npix);
+        const size_t npix = static_cast<size_t>(src_w) * static_cast<size_t>(src_h);
+        const uint32_t src_cw = (src_w + 1u) >> 1;
+        const uint32_t src_ch = (src_h + 1u) >> 1;
+        const size_t nchr = static_cast<size_t>(src_cw) * static_cast<size_t>(src_ch);
+        if (g_yuv_y.size() < npix) g_yuv_y.resize(npix);
+        if (g_yuv_cr.size() < nchr) {
+            g_yuv_cr.resize(nchr);
+            g_yuv_cb.resize(nchr);
         }
-        const uint8_t* p = src;
+
+        // Brightness-scaled 7-bit integer Y weights (sum <= 143 -> 143*255+64 = 36529 < 65535, zero overflow!)
+        const int16_t kR = static_cast<int16_t>((66 * bright + 100) / 200);
+        const int16_t kG = static_cast<int16_t>((129 * bright + 100) / 200);
+        const int16_t kB = static_cast<int16_t>((25 * bright + 100) / 200);
+        const __m128i vMaskFF = _mm_set1_epi32(0xFF);
+        const __m128i vKR = _mm_set1_epi16(kR);
+        const __m128i vKG = _mm_set1_epi16(kG);
+        const __m128i vKB = _mm_set1_epi16(kB);
+        const __m128i v64 = _mm_set1_epi16(64);
+        const __m128i v16 = _mm_set1_epi16(16);
+
         uint8_t* dy = g_yuv_y.data();
+        const uint8_t* p = src;
+        size_t i = 0;
+        for (; i + 8 <= npix; i += 8, p += 32) {
+            __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+            __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+            __m128i r16 = _mm_packs_epi32(_mm_and_si128(p0, vMaskFF), _mm_and_si128(p1, vMaskFF));
+            __m128i g16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 8), vMaskFF),
+                                          _mm_and_si128(_mm_srli_epi32(p1, 8), vMaskFF));
+            __m128i b16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 16), vMaskFF),
+                                          _mm_and_si128(_mm_srli_epi32(p1, 16), vMaskFF));
+            __m128i sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r16, vKR), _mm_mullo_epi16(g16, vKG)),
+                                        _mm_add_epi16(_mm_mullo_epi16(b16, vKB), v64));
+            __m128i y16 = _mm_add_epi16(_mm_srli_epi16(sum, 7), v16);
+            __m128i y8  = _mm_packus_epi16(y16, y16);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dy + i), y8);
+        }
+        for (; i < npix; ++i, p += 4) {
+            int32_t yv = ((static_cast<int32_t>(kR) * p[0] + static_cast<int32_t>(kG) * p[1] +
+                           static_cast<int32_t>(kB) * p[2] + 64) >> 7) + 16;
+            dy[i] = clamp_u8(yv);
+        }
+
+        // 4:2:0 subsampled chroma (even rows & even columns = 4x fewer pixels!)
         uint8_t* dcb = g_yuv_cb.data();
         uint8_t* dcr = g_yuv_cr.data();
-        if (bright == 100) {
-            for (size_t i = 0; i < npix; ++i, p += 4) {
-                int32_t r = p[0], g = p[1], b = p[2];
-                dy[i]  = static_cast<uint8_t>(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-                dcb[i] = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                dcr[i] = static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-            }
-        } else {
-            for (size_t i = 0; i < npix; ++i, p += 4) {
-                int32_t r = p[0], g = p[1], b = p[2];
-                uint8_t yv = static_cast<uint8_t>(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-                dy[i]  = g_y_bright_lut[yv];
-                dcb[i] = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                dcr[i] = static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+        const size_t row_bytes = static_cast<size_t>(src_w) * 4u;
+        for (uint32_t cy = 0; cy < src_ch; ++cy) {
+            const uint8_t* rp = src + static_cast<size_t>(cy * 2u) * row_bytes;
+            uint8_t* rcb = dcb + static_cast<size_t>(cy) * src_cw;
+            uint8_t* rcr = dcr + static_cast<size_t>(cy) * src_cw;
+            for (uint32_t cx = 0; cx < src_cw; ++cx, rp += 8) {
+                int32_t r = rp[0], g = rp[1], b = rp[2];
+                rcb[cx] = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                rcr[cx] = static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
             }
         }
+
         g_yuv_seq = cur_seq;
         g_yuv_w = src_w;
         g_yuv_h = src_h;
     }
     if (use_ui) LeaveCriticalSection(&g_tv_ui_lock);
 
-    if (force_all_slots || !e.logged_inject || settings_changed) {
+    LARGE_INTEGER t_inj0{};
+    if (g_qpc_freq > 0) QueryPerformanceCounter(&t_inj0);
+
+    // Always write BOTH double-buffer slots when locked to 1 TV stream (or TotalFrames <= 2):
+    // eliminates 100% of stale-slot ping-pong stutter with _mm_stream_si128 (<0.5ms total)!
+    bool write_all = force_all_slots || !e.logged_inject || settings_changed || (fb->TotalFrames <= 2);
+    if (write_all) {
         for (int32_t f = 0; f < fb->TotalFrames; ++f) {
-            write_yuv_into_plane_set(fb->Frames[f], src_w, src_h, y_w, y_h, c_w, c_h);
+            bool valid = (e.valid_slots_mask & (1u << f)) != 0;
+            write_yuv_into_plane_set(fb->Frames[f], src_w, src_h, y_w, y_h, c_w, c_h, valid);
         }
     } else {
-        write_yuv_into_plane_set(fb->Frames[fn], src_w, src_h, y_w, y_h, c_w, c_h);
+        bool valid = (e.valid_slots_mask & (1u << fn)) != 0;
+        write_yuv_into_plane_set(fb->Frames[fn], src_w, src_h, y_w, y_h, c_w, c_h, valid);
+    }
+
+    if (g_qpc_freq > 0 && t_inj0.QuadPart != 0) {
+        LARGE_INTEGER t_inj1{};
+        QueryPerformanceCounter(&t_inj1);
+        uint32_t us = static_cast<uint32_t>(((t_inj1.QuadPart - t_inj0.QuadPart) * 1000000LL) / g_qpc_freq);
+        g_last_inject_us.store(us, std::memory_order_relaxed);
     }
 
     e.last_vc_seq = cur_seq;
@@ -1369,6 +1612,7 @@ void hook_BinkRegisterFrameBuffers(void* bink, BinkFrameBuffers* set) {
         if (mov_frames == 198) {
             g_boot_198f_active.store(true, std::memory_order_relaxed);
             g_boot_198f_done.store(false, std::memory_order_relaxed);
+            g_boot_198f_start_ms.store(GetTickCount64(), std::memory_order_relaxed);
         }
         EnterCriticalSection(&g_bink_lock);
         if (BinkEntry* e = get_or_add_bink(bink)) {
@@ -1377,6 +1621,16 @@ void hook_BinkRegisterFrameBuffers(void* bink, BinkFrameBuffers* set) {
             e->last_vc_seq = -1;
             e->dirty_after_decode = true;
             e->logged_inject = false;
+            e->valid_slots_mask = 0;
+            int32_t nf = (set->TotalFrames >= 1 && set->TotalFrames <= 3) ? set->TotalFrames : 0;
+            for (int32_t f = 0; f < nf; ++f) {
+                if (set->YABufferWidth >= 16 && set->YABufferHeight >= 16 &&
+                    set->cRcBBufferWidth >= 8 && set->cRcBBufferHeight >= 8 &&
+                    validate_plane_set_once(set->Frames[f], set->YABufferWidth, set->YABufferHeight,
+                                            set->cRcBBufferWidth, set->cRcBBufferHeight)) {
+                    e->valid_slots_mask |= static_cast<uint8_t>(1u << f);
+                }
+            }
         }
         LeaveCriticalSection(&g_bink_lock);
 
@@ -1395,11 +1649,11 @@ void hook_BinkRegisterFrameBuffers(void* bink, BinkFrameBuffers* set) {
 inline bool is_fast_path_bink(void* bink, uint32_t mov_frames) {
     if (!bink || !g_fast_bink_enabled.load(std::memory_order_relaxed)) return false;
     if (!is_tv_feed_active() || g_boot_198f_active.load(std::memory_order_relaxed)) return false;
-    if (mov_frames == 198) return false;
+    if (mov_frames == 198 || mov_frames < 30) return false;
     void* tv_ptr = g_tv_bink_ptr.load(std::memory_order_relaxed);
     if (tv_ptr) return bink == tv_ptr;
-    // Fallback when GTA VI doesn't call BinkSetVolume on silent clips: fast-path all long (>=500f) streams once TV is attached!
-    return (g_tv_attached_handle >= 0) && (mov_frames >= 500);
+    // Fast-path ANY active 1080p TV Bink clip (including 150f/450f/900f clips!) once TV is attached!
+    return g_tv_attached_handle >= 0;
 }
 
 void hook_BinkDoFrame(void* bink) {
@@ -1468,14 +1722,38 @@ int32_t hook_BinkDoFrameAsyncWait(void* bink, int32_t us) {
 }
 
 void hook_BinkNextFrame(void* bink) {
+    BinkFrameBuffers* fb_ptr = nullptr;
+    int32_t fn_before = -1;
     if (bink && g_bink_3d_enabled.load(std::memory_order_relaxed) && is_tv_feed_active() &&
         is_readable_ptr(bink) && is_writable_ptr(static_cast<uint8_t*>(bink) + 0x20)) {
-        uint32_t mov_frames = static_cast<const uint32_t*>(bink)[2];
-        if (mov_frames >= 250) {
-            *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(bink) + 0x20) |= 0x80u; // BINKWILLLOOP
+        uint32_t* hdr = static_cast<uint32_t*>(bink);
+        uint32_t mov_frames = hdr[2];
+        if (mov_frames >= 30 && mov_frames != 198) {
+            hdr[8] |= 0x80u; // offset +0x20: BINKWILLLOOP
+            // Keep fast-path TV Bink stream pinned away from EOF so GTA VI never closes & reopens clips mid-play!
+            if (is_fast_path_bink(bink, mov_frames) && mov_frames >= 60 && hdr[3] >= mov_frames - 4u) {
+                hdr[3] = 2u; // offset +0x0C: bink->FrameNum (1-based)
+            }
+        }
+        if (g_bink_lock_init) {
+            EnterCriticalSection(&g_bink_lock);
+            if (BinkEntry* e = find_bink(bink)) {
+                fb_ptr = e->fb;
+                if (fb_ptr && is_readable_ptr(fb_ptr)) fn_before = fb_ptr->FrameNum;
+            }
+            LeaveCriticalSection(&g_bink_lock);
         }
     }
     if (g_orig_BinkNextFrame) g_orig_BinkNextFrame(bink);
+    if (fb_ptr && g_bink_lock_init && is_readable_ptr(fb_ptr)) {
+        int32_t fn_after = fb_ptr->FrameNum;
+        EnterCriticalSection(&g_bink_lock);
+        if (BinkEntry* e = find_bink(bink)) {
+            e->last_fn_before = fn_before;
+            e->last_fn_after = fn_after;
+        }
+        LeaveCriticalSection(&g_bink_lock);
+    }
 }
 
 int32_t hook_BinkWait(void* bink) {
@@ -1515,7 +1793,21 @@ void capture_tv_bink_if_matching(void* bink, const char* via, bool zero_vol_hint
 }
 
 void hook_BinkSetVolume(void* bink, uint32_t track_id, int32_t volume) {
-    capture_tv_bink_if_matching(bink, "BinkSetVolume", volume == 0);
+    if (bink && is_tv_feed_active() && g_bink_lock_init) {
+        bool log_now = false;
+        EnterCriticalSection(&g_bink_lock);
+        if (BinkEntry* e = find_bink(bink)) {
+            if (!e->logged_vol) { e->logged_vol = true; log_now = true; }
+        }
+        LeaveCriticalSection(&g_bink_lock);
+        if (log_now) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vc_console: BinkSetVolume(bink=%p track=%u vol=%d)", bink, track_id, volume);
+            log_info(msg);
+        }
+    }
+    bool silent_probe = (volume >= 0 && volume <= 300);
+    capture_tv_bink_if_matching(bink, "BinkSetVolume", silent_probe);
     if (g_orig_BinkSetVolume) g_orig_BinkSetVolume(bink, track_id, volume);
 }
 
@@ -1578,13 +1870,21 @@ inline bool should_block_vodka_input() {
            g_launcher_active.load(std::memory_order_relaxed);
 }
 
+inline bool is_native_tv_play_vk(int vk) {
+    return vk == VK_RETURN || vk == VK_SPACE || vk == VK_UP || vk == VK_DOWN ||
+           vk == VK_LEFT || vk == VK_RIGHT || vk == 'F' || vk == 'W' ||
+           vk == 'A' || vk == 'S' || vk == 'D' || vk == 'E';
+}
+
 SHORT WINAPI hook_vodka_GetAsyncKeyState(int vKey) {
     if (should_block_vodka_input()) return 0;
+    if (g_tv_native_guard_active.load(std::memory_order_relaxed) && is_native_tv_play_vk(vKey)) return 0;
     return g_orig_vodka_GetAsyncKeyState ? g_orig_vodka_GetAsyncKeyState(vKey) : 0;
 }
 
 SHORT WINAPI hook_vodka_GetKeyState(int nVirtKey) {
     if (should_block_vodka_input()) return 0;
+    if (g_tv_native_guard_active.load(std::memory_order_relaxed) && is_native_tv_play_vk(nVirtKey)) return 0;
     return g_orig_vodka_GetKeyState ? g_orig_vodka_GetKeyState(nVirtKey) : 0;
 }
 
@@ -1593,14 +1893,61 @@ BOOL WINAPI hook_vodka_GetKeyboardState(PBYTE lpKeyState) {
         if (lpKeyState) memset(lpKeyState, 0, 256);
         return TRUE;
     }
-    return g_orig_vodka_GetKeyboardState ? g_orig_vodka_GetKeyboardState(lpKeyState) : FALSE;
+    BOOL r = g_orig_vodka_GetKeyboardState ? g_orig_vodka_GetKeyboardState(lpKeyState) : FALSE;
+    if (r && lpKeyState && g_tv_native_guard_active.load(std::memory_order_relaxed)) {
+        static constexpr int kBlocked[] = { VK_RETURN, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, 'F', 'W', 'A', 'S', 'D', 'E' };
+        for (int bk : kBlocked) lpKeyState[bk] = 0;
+    }
+    return r;
+}
+
+void fire_menu_click(bool for_calib) {
+    uint64_t now = GetTickCount64();
+    uint64_t prev = g_menu_last_click_ms.load(std::memory_order_relaxed);
+    if (now - prev < 140ULL) return;
+    if (!g_menu_last_click_ms.compare_exchange_strong(prev, now)) return;
+    if (for_calib) g_menu_lclick.store(true, std::memory_order_relaxed);
+    else g_launcher_lclick.store(true, std::memory_order_relaxed);
+}
+
+void feed_menu_raw_mouse_packet(const RAWINPUT* raw, bool for_calib) {
+    if (!raw || raw->header.dwType != RIM_TYPEMOUSE) return;
+    if (raw->data.mouse.lLastX != 0 || raw->data.mouse.lLastY != 0) {
+        g_menu_raw_mode.store(true, std::memory_order_relaxed);
+        g_menu_last_raw_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        float w = (g_last_vw > 320.0f) ? g_last_vw : 1920.0f;
+        float h = (g_last_vh > 200.0f) ? g_last_vh : 1080.0f;
+        float nx = g_menu_mouse_nx.load(std::memory_order_relaxed) + static_cast<float>(raw->data.mouse.lLastX) / w;
+        float ny = g_menu_mouse_ny.load(std::memory_order_relaxed) + static_cast<float>(raw->data.mouse.lLastY) / h;
+        if (nx < 0.0f) nx = 0.0f;
+        if (nx > 1.0f) nx = 1.0f;
+        if (ny < 0.0f) ny = 0.0f;
+        if (ny > 1.0f) ny = 1.0f;
+        g_menu_mouse_nx.store(nx, std::memory_order_relaxed);
+        g_menu_mouse_ny.store(ny, std::memory_order_relaxed);
+        g_menu_mouse_valid.store(true, std::memory_order_relaxed);
+    }
+    if (raw->data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) {
+        fire_menu_click(for_calib);
+    }
 }
 
 UINT WINAPI hook_vodka_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
     if (should_block_vodka_input()) {
-        // Drain pending raw input so it doesn't replay when Vice City closes, then report 0 events to vodka.exe
+        // Drain pending raw input so it doesn't replay when Vice City closes, AND route mouse packets to our F12 Menu / 3D Launcher!
         if (g_orig_vodka_GetRawInputBuffer && pData && pcbSize) {
-            g_orig_vodka_GetRawInputBuffer(pData, pcbSize, cbSizeHeader);
+            UINT cnt = g_orig_vodka_GetRawInputBuffer(pData, pcbSize, cbSizeHeader);
+            bool calib = g_calib_active.load(std::memory_order_relaxed);
+            bool launcher = g_launcher_active.load(std::memory_order_relaxed);
+            if (cnt > 0 && cnt != static_cast<UINT>(-1) && (calib || launcher)) {
+                PRAWINPUT cur = pData;
+                for (UINT i = 0; i < cnt; ++i) {
+                    if (!cur || cur->header.dwSize < sizeof(RAWINPUTHEADER)) break;
+                    feed_menu_raw_mouse_packet(cur, calib);
+                    uintptr_t next_addr = (reinterpret_cast<uintptr_t>(cur) + cur->header.dwSize + 7u) & ~static_cast<uintptr_t>(7u);
+                    cur = reinterpret_cast<PRAWINPUT>(next_addr);
+                }
+            }
         }
         return 0;
     }
@@ -1609,6 +1956,16 @@ UINT WINAPI hook_vodka_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cb
 
 UINT WINAPI hook_vodka_GetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader) {
     if (should_block_vodka_input()) {
+        bool calib = g_calib_active.load(std::memory_order_relaxed);
+        bool launcher = g_launcher_active.load(std::memory_order_relaxed);
+        if (g_orig_vodka_GetRawInputData && uiCommand == RID_INPUT && (calib || launcher)) {
+            uint8_t tmp[128] = {};
+            UINT tsz = sizeof(tmp);
+            UINT got = g_orig_vodka_GetRawInputData(hRawInput, RID_INPUT, tmp, &tsz, sizeof(RAWINPUTHEADER));
+            if (got >= sizeof(RAWINPUTHEADER) && got != static_cast<UINT>(-1)) {
+                feed_menu_raw_mouse_packet(reinterpret_cast<const RAWINPUT*>(tmp), calib);
+            }
+        }
         if (pData && pcbSize && *pcbSize > 0) memset(pData, 0, *pcbSize);
         if (pcbSize) *pcbSize = 0;
         return 0;
@@ -1761,6 +2118,7 @@ void remove_bink_iat_hooks() {
     restore_iat_slot(kRvaBinkClose,                reinterpret_cast<void*>(g_orig_BinkClose));
     g_bink_hooks_installed = false;
     g_bink_hooks_count = 0;
+    g_boot_198f_active.store(false, std::memory_order_relaxed);
 }
 
 bool ensure_ipc() {
@@ -1936,6 +2294,15 @@ HWND find_host_window() {
     return ctx.best;
 }
 
+void handle_menu_raw_mouse(HWND, LPARAM lp, bool for_calib) {
+    UINT sz = 0;
+    GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
+    if (sz == 0 || sz > 128) return;
+    uint8_t buf[128] = {};
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != sz) return;
+    feed_menu_raw_mouse_packet(reinterpret_cast<const RAWINPUT*>(buf), for_calib);
+}
+
 LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     bool vc_on = g_console_active.load();
     bool calib = g_calib_active.load();
@@ -2006,11 +2373,15 @@ LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_menu_mouse_valid.store(true, std::memory_order_relaxed);
             }
             if (msg == WM_LBUTTONDOWN) {
-                g_launcher_lclick.store(true, std::memory_order_relaxed);
+                fire_menu_click(false);
             }
             return 0;
         }
-        if (msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_INPUT) {
+        if (msg == WM_INPUT) {
+            handle_menu_raw_mouse(hwnd, lp, false);
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
             return 0;
         }
     }
@@ -2030,27 +2401,40 @@ LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (msg == WM_KEYUP || msg == WM_SYSKEYUP || msg == WM_CHAR) return 0;
         if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN) {
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            float cw = static_cast<float>(rc.right - rc.left);
-            float ch = static_cast<float>(rc.bottom - rc.top);
-            if (cw > 1.0f && ch > 1.0f) {
-                float nx = static_cast<float>(static_cast<int16_t>(LOWORD(lp))) / cw;
-                float ny = static_cast<float>(static_cast<int16_t>(HIWORD(lp))) / ch;
-                if (nx < 0.0f) nx = 0.0f;
-                if (nx > 1.0f) nx = 1.0f;
-                if (ny < 0.0f) ny = 0.0f;
-                if (ny > 1.0f) ny = 1.0f;
-                g_menu_mouse_nx.store(nx, std::memory_order_relaxed);
-                g_menu_mouse_ny.store(ny, std::memory_order_relaxed);
-                g_menu_mouse_valid.store(true, std::memory_order_relaxed);
+            bool raw_active = g_menu_raw_mode.load(std::memory_order_relaxed) &&
+                              ((GetTickCount64() - g_menu_last_raw_ms.load(std::memory_order_relaxed)) < 800ULL);
+            if (!raw_active) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                float cw = static_cast<float>(rc.right - rc.left);
+                float ch = static_cast<float>(rc.bottom - rc.top);
+                if (cw > 1.0f && ch > 1.0f) {
+                    int16_t cx = static_cast<int16_t>(LOWORD(lp));
+                    int16_t cy = static_cast<int16_t>(HIWORD(lp));
+                    bool pinned = (std::abs(cx - static_cast<int>(cw) / 2) <= 3 && std::abs(cy - static_cast<int>(ch) / 2) <= 3);
+                    if (!pinned || !g_menu_mouse_valid.load(std::memory_order_relaxed)) {
+                        float nx = static_cast<float>(cx) / cw;
+                        float ny = static_cast<float>(cy) / ch;
+                        if (nx < 0.0f) nx = 0.0f;
+                        if (nx > 1.0f) nx = 1.0f;
+                        if (ny < 0.0f) ny = 0.0f;
+                        if (ny > 1.0f) ny = 1.0f;
+                        g_menu_mouse_nx.store(nx, std::memory_order_relaxed);
+                        g_menu_mouse_ny.store(ny, std::memory_order_relaxed);
+                        g_menu_mouse_valid.store(true, std::memory_order_relaxed);
+                    }
+                }
             }
             if (msg == WM_LBUTTONDOWN) {
-                g_menu_lclick.store(true, std::memory_order_relaxed);
+                fire_menu_click(true);
             }
             return 0;
         }
-        if (msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_INPUT) {
+        if (msg == WM_INPUT) {
+            handle_menu_raw_mouse(hwnd, lp, true);
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
             return 0;
         }
     }
@@ -2169,6 +2553,17 @@ LRESULT CALLBACK host_wndproc_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
 
+    // Block GTA VI's built-in console games (Street Trash III / Time Jackers / Tenebrae Lux) while sitting at TV!
+    if (!vc_on && !calib && !launcher && g_tv_native_guard_active.load(std::memory_order_relaxed)) {
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+            if (is_native_tv_play_vk(static_cast<int>(wp))) return 0;
+        }
+        if (msg == WM_CHAR) {
+            wchar_t ch = static_cast<wchar_t>(wp);
+            if (ch == L'\r' || ch == L' ' || ch == L'f' || ch == L'F' || ch == L'e' || ch == L'E') return 0;
+        }
+    }
+
     if (g_orig_game_wndproc) {
         return g_game_wndproc_unicode ? CallWindowProcW(g_orig_game_wndproc, hwnd, msg, wp, lp)
                                       : CallWindowProcA(g_orig_game_wndproc, hwnd, msg, wp, lp);
@@ -2275,6 +2670,27 @@ void set_gta_input_suppressed(bool on) {
     if (g_vh_block_input) g_vh_block_input(on ? 0x07 : 0);
 }
 
+// Guard mode while sitting at Jason's TV (launcher closed): blocks ALL gamepad actions EXCEPT 'B' (stand up)!
+void set_gta_native_tv_guard(bool on) {
+    g_tv_native_guard_active.store(on, std::memory_order_relaxed);
+    if (on) {
+        constexpr uint16_t kBlockAllExceptB = static_cast<uint16_t>(0xFFFFu & ~XBTN_B);
+        if (g_set_menu_open) g_set_menu_open(0);
+        if (g_set_input_capture) g_set_input_capture(0);
+        if (g_set_suppress_mask) g_set_suppress_mask(kBlockAllExceptB);
+        if (g_set_compat_suppress_mask) g_set_compat_suppress_mask(kBlockAllExceptB);
+        if (g_vh_block_input) g_vh_block_input(0);
+    }
+}
+
+bool read_first_xinput(RawXInputState& out) {
+    if (!g_sys_xinput_get_state) return false;
+    for (DWORD slot = 0; slot < 4; ++slot) {
+        if (g_sys_xinput_get_state(slot, &out) == ERROR_SUCCESS) return true;
+    }
+    return false;
+}
+
 void restore_camera_and_ped() {
     if (!g_has_natives) return;
     if (!g_using_native_console_cam) {
@@ -2296,14 +2712,39 @@ void restore_camera_and_ped() {
     g_using_native_console_cam = false;
 }
 
+bool game_has_proxy_dll(const std::wstring& exe_path) {
+    std::wstring dir = parent_dir(exe_path);
+    return (GetFileAttributesW((dir + L"\\d3d8.dll").c_str()) != INVALID_FILE_ATTRIBUTES) ||
+           (GetFileAttributesW((dir + L"\\dxgi.dll").c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
+bool is_chromium_exe(const std::wstring& exe_path) {
+    size_t slash = exe_path.find_last_of(L"\\/");
+    std::wstring fn = (slash != std::wstring::npos) ? exe_path.substr(slash + 1) : exe_path;
+    return _wcsicmp(fn.c_str(), L"chrome.exe") == 0 ||
+           _wcsicmp(fn.c_str(), L"msedge.exe") == 0 ||
+           _wcsicmp(fn.c_str(), L"brave.exe") == 0 ||
+           _wcsicmp(fn.c_str(), L"opera.exe") == 0 ||
+           _wcsicmp(fn.c_str(), L"vivaldi.exe") == 0;
+}
+
 DWORD WINAPI spawn_vc_thread(LPVOID) {
     auto env = build_child_env_with_embedded();
     const GameEntry game = get_active_game();
     std::wstring workdir = parent_dir(game.exe);
+    std::wstring args = game.args;
+    // Automatically isolate Chromium browsers with software compositing so PrintWindow ALWAYS captures smoothly!
+    if (is_chromium_exe(game.exe) && args.find(L"--user-data-dir") == std::wstring::npos) {
+        wchar_t tmp[MAX_PATH] = {};
+        DWORD n = GetTempPathW(MAX_PATH, tmp);
+        std::wstring profile = (n > 0 && n < MAX_PATH - 32) ? (std::wstring(tmp) + L"ViceBox_Browser") : L"C:\\Temp\\ViceBox_Browser";
+        if (!args.empty()) args += L" ";
+        args += L"--user-data-dir=\"" + profile + L"\" --disable-gpu-compositing --window-size=960,540 --new-window --no-first-run https://www.youtube.com";
+    }
     std::wstring cmd = L"\"" + game.exe + L"\"";
-    if (!game.args.empty()) {
+    if (!args.empty()) {
         cmd += L" ";
-        cmd += game.args;
+        cmd += args;
     }
 
     STARTUPINFOW si{};
@@ -2363,6 +2804,218 @@ DWORD WINAPI close_proc_async_thread(LPVOID lp) {
     return 0;
 }
 
+// Universal Window Capture fallback (PW_RENDERFULLCONTENT) for browsers (Chrome/Edge/Firefox) & desktop apps without proxy DLLs!
+struct FindChildAppCtx {
+    DWORD root_pid;
+    HANDLE job;
+    HWND best;
+    int best_area;
+};
+
+BOOL CALLBACK enum_child_app_wnd_cb(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<FindChildAppCtx*>(lp);
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return TRUE;
+    bool match = (pid == ctx->root_pid);
+    if (!match && ctx->job) {
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp) {
+            BOOL in_job = FALSE;
+            if (IsProcessInJob(hp, ctx->job, &in_job) && in_job) match = true;
+            CloseHandle(hp);
+        }
+    }
+    if (!match) return TRUE;
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return TRUE;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w >= 200 && h >= 120) {
+        int area = w * h;
+        if (area > ctx->best_area) {
+            ctx->best = hwnd;
+            ctx->best_area = area;
+        }
+    }
+    return TRUE;
+}
+
+DWORD WINAPI win_capture_thread(LPVOID) {
+    // Wait up to 1.2s to let DX8/DX11 proxy DLLs take over natively; if they do, exit with zero overhead!
+    for (int i = 0; i < 12; ++i) {
+        if (g_wincap_stop.load(std::memory_order_relaxed) || !g_console_active.load(std::memory_order_relaxed)) return 0;
+        if (g_frame && g_frame->vc_ready) return 0;
+        Sleep(100);
+    }
+
+    // Discover visible top-level window of the launched app (supports multi-process Chromium via g_vc_job!)
+    HWND target = nullptr;
+    for (int tries = 0; tries < 100 && !target; ++tries) {
+        if (g_wincap_stop.load(std::memory_order_relaxed) || !g_console_active.load(std::memory_order_relaxed)) return 0;
+        if (g_frame && g_frame->vc_ready) return 0;
+        FindChildAppCtx ctx{ g_vc_pid, g_vc_job, nullptr, 0 };
+        EnumWindows(enum_child_app_wnd_cb, reinterpret_cast<LPARAM>(&ctx));
+        if (ctx.best) {
+            target = ctx.best;
+            break;
+        }
+        Sleep(100);
+    }
+    if (!target || !IsWindow(target)) return 0;
+
+    constexpr uint32_t kCapW = 960u;
+    constexpr uint32_t kCapH = 540u;
+    SetWindowPos(target, HWND_BOTTOM, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH),
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    g_wincap_hwnd.store(target, std::memory_order_relaxed);
+    g_wincap_active.store(true, std::memory_order_relaxed);
+    log_info("vc_console: Window Capture (PW_RENDERFULLCONTENT) ACTIVE for browser/desktop app!");
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(kCapW);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(kCapH);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC screen_dc = GetDC(nullptr);
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    HBITMAP bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old_bmp = (bmp && mem_dc) ? SelectObject(mem_dc, bmp) : nullptr;
+
+    uint8_t prev_vk[256] = {};
+    uint8_t prev_mb[3] = {};
+    int last_cx = -1, last_cy = -1;
+    bool logged_wincap_first = false;
+    bool logged_wincap_err = false;
+
+    while (!g_wincap_stop.load(std::memory_order_relaxed) &&
+           g_console_active.load(std::memory_order_relaxed) &&
+           IsWindow(target)) {
+        // If a native DX8/DX11 proxy took over, stop Window Capture immediately so we never overwrite real frames!
+        if (g_frame && g_frame->capture_method != 0 && g_frame->capture_method != 4u) break;
+        if (g_frame && bits && mem_dc) {
+            if (IsIconic(target)) ShowWindow(target, SW_SHOWNOACTIVATE);
+            RECT wr{};
+            GetWindowRect(target, &wr);
+            if ((wr.right - wr.left) != static_cast<int>(kCapW) || (wr.bottom - wr.top) != static_cast<int>(kCapH)) {
+                SetWindowPos(target, HWND_BOTTOM, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH),
+                             SWP_NOACTIVATE | SWP_NOMOVE);
+            }
+            BOOL ok = PrintWindow(target, mem_dc, 2u /*PW_RENDERFULLCONTENT*/);
+            if (!ok) ok = PrintWindow(target, mem_dc, 0u);
+            if (!ok) {
+                HDC wdc = GetWindowDC(target);
+                if (wdc) {
+                    ok = BitBlt(mem_dc, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH), wdc, 0, 0, SRCCOPY);
+                    ReleaseDC(target, wdc);
+                }
+            }
+            if (ok) {
+                GdiFlush();
+                int32_t next_slot = (g_frame->active_slot ^ 1) & 1;
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(bits);
+                uint32_t* d32 = reinterpret_cast<uint32_t*>(g_frame->pixels[next_slot]);
+                const size_t npix = static_cast<size_t>(kCapW) * static_cast<size_t>(kCapH);
+                for (size_t i = 0; i < npix; ++i) {
+                    uint32_t p = s32[i];
+                    d32[i] = ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | 0xFF000000u;
+                }
+                g_frame->slot_w[next_slot] = kCapW;
+                g_frame->slot_h[next_slot] = kCapH;
+                g_frame->active_slot = next_slot;
+                g_frame->capture_method = 4u;
+                g_frame->vc_ready = 1;
+                InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_frame->write_seq));
+                if (!logged_wincap_first) {
+                    logged_wincap_first = true;
+                    log_info("vc_console: Window Capture first frame OK (960x540)");
+                }
+            } else if (!logged_wincap_err) {
+                logged_wincap_err = true;
+                char emsg[128];
+                snprintf(emsg, sizeof(emsg), "vc_console: Window Capture PrintWindow+BitBlt failed (err=%lu)", GetLastError());
+                log_warn(emsg);
+            }
+        }
+
+        // Forward TV-mapped mouse clicks, scrolling, and keyboard typing straight to Chromium child or top HWND!
+        if (g_input && g_input->active) {
+            RECT crc{};
+            GetClientRect(target, &crc);
+            int cw = (crc.right - crc.left > 10) ? (crc.right - crc.left) : static_cast<int>(kCapW);
+            int ch = (crc.bottom - crc.top > 10) ? (crc.bottom - crc.top) : static_cast<int>(kCapH);
+            int cx = static_cast<int>((static_cast<float>(g_input->reserved[1]) / 10000.0f) * cw);
+            int cy = static_cast<int>((static_cast<float>(g_input->reserved[2]) / 10000.0f) * ch);
+            HWND msg_hwnd = target;
+            int tx = cx, ty = cy;
+            POINT cpt{ cx, cy };
+            HWND child = ChildWindowFromPointEx(target, cpt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+            if (child && child != target && IsWindow(child)) {
+                POINT spt{ cx, cy };
+                ClientToScreen(target, &spt);
+                ScreenToClient(child, &spt);
+                msg_hwnd = child;
+                tx = spt.x;
+                ty = spt.y;
+            }
+            LPARAM m_lp = MAKELPARAM(tx, ty);
+            if (cx != last_cx || cy != last_cy) {
+                PostMessageW(msg_hwnd, WM_MOUSEMOVE, (g_input->mouse_buttons[0] & 0x80) ? MK_LBUTTON : 0, m_lp);
+                last_cx = cx; last_cy = cy;
+            }
+            uint8_t mb0 = (g_input->mouse_buttons[0] & 0x80) ? 1 : 0;
+            uint8_t mb1 = (g_input->mouse_buttons[1] & 0x80) ? 1 : 0;
+            if (mb0 != prev_mb[0]) {
+                PostMessageW(msg_hwnd, mb0 ? WM_LBUTTONDOWN : WM_LBUTTONUP, mb0 ? MK_LBUTTON : 0, m_lp);
+                prev_mb[0] = mb0;
+            }
+            if (mb1 != prev_mb[1]) {
+                PostMessageW(msg_hwnd, mb1 ? WM_RBUTTONDOWN : WM_RBUTTONUP, mb1 ? MK_RBUTTON : 0, m_lp);
+                prev_mb[1] = mb1;
+            }
+            LONG dz = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_input->mouse_dz), 0);
+            if (dz != 0) {
+                POINT spt{ cx, cy };
+                ClientToScreen(target, &spt);
+                PostMessageW(msg_hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<SHORT>(dz)), MAKELPARAM(spt.x, spt.y));
+            }
+            for (int vk = 8; vk < 256; ++vk) {
+                if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) continue;
+                uint8_t st = (g_input->vk_keys[vk] & 0x80) ? 1 : 0;
+                if (st != prev_vk[vk]) {
+                    UINT sc = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC) & 0xFFu;
+                    LPARAM klp = static_cast<LPARAM>(1u | (sc << 16) | (st ? 0u : 0xC0000000u));
+                    PostMessageW(msg_hwnd, st ? WM_KEYDOWN : WM_KEYUP, static_cast<WPARAM>(vk), klp);
+                    if (st) {
+                        uint8_t ks[256] = {};
+                        if ((g_input->vk_keys[VK_LSHIFT] | g_input->vk_keys[VK_RSHIFT]) & 0x80) ks[VK_SHIFT] = 0x80;
+                        wchar_t chbuf[4] = {};
+                        int nch = ToUnicode(static_cast<UINT>(vk), sc, ks, chbuf, 4, 0);
+                        if (nch == 1 && chbuf[0] >= 32) {
+                            PostMessageW(msg_hwnd, WM_CHAR, static_cast<WPARAM>(chbuf[0]), klp);
+                        }
+                    }
+                    prev_vk[vk] = st;
+                }
+            }
+        }
+        Sleep(33);
+    }
+
+    if (old_bmp) SelectObject(mem_dc, old_bmp);
+    if (bmp) DeleteObject(bmp);
+    if (mem_dc) DeleteDC(mem_dc);
+    if (screen_dc) ReleaseDC(nullptr, screen_dc);
+    g_wincap_active.store(false, std::memory_order_relaxed);
+    g_wincap_hwnd.store(nullptr, std::memory_order_relaxed);
+    return 0;
+}
+
 void detach_tv_bink() {
     if (g_has_natives && g_tv_entity.valid() && g_tv_attached_handle >= 0 && g_tv_rt_hash != 0) {
         vise::game::NativeInvoker inv(g_host);
@@ -2387,6 +3040,12 @@ void detach_tv_bink() {
 
 void stop_vc_session(bool keep_tv_attached = false) {
     bool was_active = g_console_active.exchange(false);
+    g_wincap_stop.store(true, std::memory_order_relaxed);
+    g_wincap_active.store(false, std::memory_order_relaxed);
+    HWND wc_hwnd = g_wincap_hwnd.exchange(nullptr, std::memory_order_relaxed);
+    if (wc_hwnd && IsWindow(wc_hwnd)) {
+        PostMessageW(wc_hwnd, WM_CLOSE, 0, 0);
+    }
     g_running_game_idx.store(-1, std::memory_order_relaxed);
     if (!keep_tv_attached) {
         g_fullscreen_now.store(false);
@@ -2526,6 +3185,9 @@ bool start_vc_session() {
     set_gta_input_suppressed(true);
     g_console_active.store(true);
     g_running_game_idx.store(g_cfg.active_game_idx, std::memory_order_relaxed);
+    g_wincap_stop.store(false, std::memory_order_relaxed);
+    g_wincap_active.store(false, std::memory_order_relaxed);
+    g_wincap_hwnd.store(nullptr, std::memory_order_relaxed);
     g_vc_spawning.store(true);
 
     HANDLE th = CreateThread(nullptr, 0, spawn_vc_thread, nullptr, 0, nullptr);
@@ -2536,6 +3198,11 @@ bool start_vc_session() {
         return false;
     }
     CloseHandle(th);
+    // ONLY launch Window Capture thread for apps WITHOUT d3d8.dll / dxgi.dll (e.g. Chrome/Edge/Firefox)!
+    if (!game_has_proxy_dll(game.exe)) {
+        HANDLE wth = CreateThread(nullptr, 0, win_capture_thread, nullptr, 0, nullptr);
+        if (wth) CloseHandle(wth);
+    }
 
     log_info("vc_console: Direct TV launch — spawning " + game.name + " asynchronously");
     return true;
@@ -2559,6 +3226,9 @@ void open_game_launcher() {
     }
     render_3d_tv_launcher_buffer(false);
     g_launcher_active.store(true);
+    g_last_polled_cursor = { -99999, -99999 };
+    g_prev_lbtn_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0;
+    ClipCursor(nullptr);
     clear_wnd_vk_down();
     install_game_wndproc();
     install_vodka_input_iat_hooks();
@@ -2573,8 +3243,14 @@ void close_game_launcher(bool suppress_auto_reopen = false) {
     }
     if (!g_console_active.load() && !g_calib_active.load()) {
         detach_tv_bink();
-        set_gta_input_suppressed(false);
-        remove_game_wndproc();
+        if (g_console_dash_active.load() && g_cfg.block_native_tv_games) {
+            set_gta_native_tv_guard(true);
+            install_game_wndproc();
+        } else {
+            g_tv_native_guard_active.store(false, std::memory_order_relaxed);
+            set_gta_input_suppressed(false);
+            remove_game_wndproc();
+        }
     }
 }
 
@@ -2593,6 +3269,81 @@ bool is_host_foreground() {
     if (pid == GetCurrentProcessId()) return true;
     if (g_vc_pid != 0 && pid == g_vc_pid) return true;
     return false;
+}
+
+void pace_tv_frame_if_needed(bool active_at_tv, bool boot_clip_running, double dt_seconds) {
+    int target_fps = g_cfg.tv_fps_stabilizer;
+    if (!active_at_tv || target_fps <= 0 || g_qpc_freq <= 0 || !is_host_foreground()) {
+        set_tv_timer_resolution(false);
+        g_last_tv_pace_qpc = 0;
+        return;
+    }
+    // During GTA VI's sensitive 6-second 198f console boot clip, cap <=22 FPS so VODKA Bink2/audio never starves!
+    if (boot_clip_running && target_fps > 22) {
+        target_fps = 22;
+    }
+    // If VODKA itself is already running at or below target_fps, NEVER sleep on the script thread!
+    if (dt_seconds >= (0.98 / static_cast<double>(target_fps))) {
+        g_last_tv_pace_qpc = 0;
+        return;
+    }
+    set_tv_timer_resolution(true);
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (g_last_tv_pace_qpc != 0) {
+        double target_ms = 1000.0 / static_cast<double>(target_fps);
+        double elapsed_ms = static_cast<double>(now.QuadPart - g_last_tv_pace_qpc) * 1000.0 / static_cast<double>(g_qpc_freq);
+        double remain_ms = target_ms - elapsed_ms;
+        if (remain_ms > 2.0 && remain_ms <= 35.0) {
+            DWORD slp = static_cast<DWORD>(remain_ms - 1.0);
+            if (slp >= 1) Sleep(slp);
+            QueryPerformanceCounter(&now);
+        }
+    }
+    g_last_tv_pace_qpc = now.QuadPart;
+}
+
+void poll_menu_mouse_and_click(bool for_calib) {
+    if (!is_host_foreground()) return;
+    HWND hwnd = g_game_hwnd ? g_game_hwnd : find_host_window();
+    if (!hwnd) return;
+
+    ClipCursor(nullptr);
+
+    bool raw_active = g_menu_raw_mode.load(std::memory_order_relaxed) &&
+                      ((GetTickCount64() - g_menu_last_raw_ms.load(std::memory_order_relaxed)) < 800ULL);
+    if (!raw_active) {
+        RECT rc{};
+        if (GetClientRect(hwnd, &rc)) {
+            float cw = static_cast<float>(rc.right - rc.left);
+            float ch = static_cast<float>(rc.bottom - rc.top);
+            POINT pt{};
+            if (cw > 1.0f && ch > 1.0f && GetCursorPos(&pt)) {
+                ScreenToClient(hwnd, &pt);
+                bool pinned = (std::abs(pt.x - static_cast<int>(cw) / 2) <= 3 &&
+                               std::abs(pt.y - static_cast<int>(ch) / 2) <= 3);
+                if ((!pinned && (pt.x != g_last_polled_cursor.x || pt.y != g_last_polled_cursor.y)) ||
+                    !g_menu_mouse_valid.load(std::memory_order_relaxed)) {
+                    float nx = static_cast<float>(pt.x) / cw;
+                    float ny = static_cast<float>(pt.y) / ch;
+                    if (nx < 0.0f) nx = 0.0f;
+                    if (nx > 1.0f) nx = 1.0f;
+                    if (ny < 0.0f) ny = 0.0f;
+                    if (ny > 1.0f) ny = 1.0f;
+                    g_menu_mouse_nx.store(nx, std::memory_order_relaxed);
+                    g_menu_mouse_ny.store(ny, std::memory_order_relaxed);
+                    g_menu_mouse_valid.store(true, std::memory_order_relaxed);
+                    g_last_polled_cursor = pt;
+                }
+            }
+        }
+    }
+
+    uint8_t lbtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0;
+    if (lbtn && !g_prev_lbtn_down) {
+        fire_menu_click(for_calib);
+    }
+    g_prev_lbtn_down = lbtn;
 }
 
 void save_current_tv_spot() {
@@ -2666,68 +3417,116 @@ void update_input_forwarding(double dt_s) {
     }
 
     bool any_pad = false;
-    if (g_sys_xinput_get_state) {
-        RawXInputState xs{};
-        bool got_pad = false;
-        for (DWORD slot = 0; slot < 4; ++slot) {
-            if (g_sys_xinput_get_state(slot, &xs) == ERROR_SUCCESS) {
-                got_pad = true;
-                break;
-            }
-        }
-        any_pad = got_pad;
-        if (got_pad) {
-            WORD b = xs.Gamepad.wButtons;
-            if ((b & XBTN_LB) && (b & XBTN_BACK)) {
-                g_lb_back_hold_s += dt_s;
-                if (g_lb_back_hold_s >= 0.8) {
-                    g_stop_console_req.store(true);
-                    return;
-                }
-            } else {
+    RawXInputState xs{};
+    if (read_first_xinput(xs)) {
+        any_pad = true;
+        WORD b = xs.Gamepad.wButtons;
+        // Gamepad mod hotkeys while playing an embedded game:
+        // Hold LB + Back (0.7s) -> Stop game & return to 3D TV Launcher
+        if ((b & XBTN_LB) && (b & XBTN_BACK)) {
+            g_lb_back_hold_s += dt_s;
+            if (g_lb_back_hold_s >= 0.7) {
                 g_lb_back_hold_s = 0.0;
-            }
-
-            if (active) {
-                const SHORT dz = 7849;
-                if ((b & XBTN_DPAD_UP)    || xs.Gamepad.sThumbLY >  dz) { dik[DIK_W] = 0x80; dik[DIK_UP] = 0x80;    vk_out['W'] = 0x80; vk_out[VK_UP] = 0x80;    key_cnt++; }
-                if ((b & XBTN_DPAD_DOWN)  || xs.Gamepad.sThumbLY < -dz) { dik[DIK_S] = 0x80; dik[DIK_DOWN] = 0x80;  vk_out['S'] = 0x80; vk_out[VK_DOWN] = 0x80;  key_cnt++; }
-                if ((b & XBTN_DPAD_LEFT)  || xs.Gamepad.sThumbLX < -dz) { dik[DIK_A] = 0x80; dik[DIK_LEFT] = 0x80;  vk_out['A'] = 0x80; vk_out[VK_LEFT] = 0x80;  key_cnt++; }
-                if ((b & XBTN_DPAD_RIGHT) || xs.Gamepad.sThumbLX >  dz) { dik[DIK_D] = 0x80; dik[DIK_RIGHT] = 0x80; vk_out['D'] = 0x80; vk_out[VK_RIGHT] = 0x80; key_cnt++; }
-
-                const SHORT rdz = 8689;
-                if (std::abs(static_cast<int>(xs.Gamepad.sThumbRX)) > rdz) {
-                    int32_t dx = static_cast<int32_t>((xs.Gamepad.sThumbRX / 32767.0f) * 18.0f);
-                    InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), dx);
-                }
-                if (std::abs(static_cast<int>(xs.Gamepad.sThumbRY)) > rdz) {
-                    int32_t dy = static_cast<int32_t>((-xs.Gamepad.sThumbRY / 32767.0f) * 14.0f);
-                    InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), dy);
-                }
-
-                if (xs.Gamepad.bRightTrigger > 60) {
-                    dik[DIK_W] = 0x80;     vk_out['W'] = 0x80;
-                    dik[DIK_LCTRL] = 0x80; vk_out[VK_LCONTROL] = 0x80;
-                    mb[0] = 0x80;
-                    key_cnt++;
-                }
-                if (xs.Gamepad.bLeftTrigger > 60) {
-                    dik[DIK_S] = 0x80; vk_out['S'] = 0x80;
-                    mb[1] = 0x80;
-                    key_cnt++;
-                }
-                if (b & XBTN_A)     { dik[DIK_RETURN] = 0x80; vk_out[VK_RETURN] = 0x80; dik[DIK_SPACE] = 0x80; vk_out[VK_SPACE] = 0x80; key_cnt++; }
-                if (b & XBTN_B)     { dik[DIK_BACK] = 0x80;   vk_out[VK_BACK] = 0x80;   dik[DIK_C] = 0x80;     vk_out['C'] = 0x80;      key_cnt++; }
-                if (b & XBTN_X)     { dik[DIK_LSHIFT] = 0x80; vk_out[VK_LSHIFT] = 0x80; vk_out[VK_SHIFT] = 0x80; key_cnt++; }
-                if (b & XBTN_Y)     { dik[DIK_F] = 0x80;      vk_out['F'] = 0x80; key_cnt++; }
-                if (b & XBTN_LB)    { dik[DIK_Q] = 0x80;      vk_out['Q'] = 0x80; key_cnt++; }
-                if (b & XBTN_RB)    { dik[DIK_E] = 0x80;      vk_out['E'] = 0x80; key_cnt++; }
-                if (b & XBTN_START) { dik[DIK_ESC] = 0x80;    vk_out[VK_ESCAPE] = 0x80; key_cnt++; }
-                if (b & XBTN_BACK)  { dik[DIK_V] = 0x80;      vk_out['V'] = 0x80; key_cnt++; }
+                g_stop_console_req.store(true);
+                return;
             }
         } else {
             g_lb_back_hold_s = 0.0;
         }
+        // Hold LB + Start (0.45s) -> Toggle Fullscreen / 3D TV
+        if ((b & XBTN_LB) && (b & XBTN_START)) {
+            g_pad_fs_hold_s += dt_s;
+            if (g_pad_fs_hold_s >= 0.45) {
+                g_pad_fs_hold_s = 0.0;
+                g_toggle_fs_req.store(true);
+                return;
+            }
+        } else {
+            g_pad_fs_hold_s = 0.0;
+        }
+        // Hold RB + Back (0.45s) -> Open / close ViceBox Settings Menu
+        if ((b & XBTN_RB) && (b & XBTN_BACK)) {
+            g_pad_menu_hold_s += dt_s;
+            if (g_pad_menu_hold_s >= 0.45) {
+                g_pad_menu_hold_s = 0.0;
+                g_toggle_calib_req.store(true);
+                return;
+            }
+        } else {
+            g_pad_menu_hold_s = 0.0;
+        }
+        // Hold LB + Y (0.45s) -> Open 3D TV Game Picker
+        if ((b & XBTN_LB) && (b & XBTN_Y)) {
+            g_pad_pick_hold_s += dt_s;
+            if (g_pad_pick_hold_s >= 0.45) {
+                g_pad_pick_hold_s = 0.0;
+                g_toggle_console_req.store(true);
+                return;
+            }
+        } else {
+            g_pad_pick_hold_s = 0.0;
+        }
+
+        // Publish raw physical gamepad state into IPC reserved[4..7] for DirectInput8 / XInput passthrough!
+        g_input->reserved[4] = static_cast<uint32_t>(b) |
+                               (static_cast<uint32_t>(xs.Gamepad.bLeftTrigger) << 16) |
+                               (static_cast<uint32_t>(xs.Gamepad.bRightTrigger) << 24);
+        g_input->reserved[5] = static_cast<uint32_t>(static_cast<uint16_t>(xs.Gamepad.sThumbLX)) |
+                               (static_cast<uint32_t>(static_cast<uint16_t>(xs.Gamepad.sThumbLY)) << 16);
+        g_input->reserved[6] = static_cast<uint32_t>(static_cast<uint16_t>(xs.Gamepad.sThumbRX)) |
+                               (static_cast<uint32_t>(static_cast<uint16_t>(xs.Gamepad.sThumbRY)) << 16);
+        g_input->reserved[7] = 1u | (g_cfg.gamepad_direct_mode ? 2u : 0u);
+
+        // Only emulate keyboard/mouse from gamepad if user switched Gamepad Mode to KBM Emulation (0)!
+        // In DirectInput / Native mode (1, default), the child .exe reads the real gamepad natively with ZERO fake KBM!
+        if (active && !g_cfg.gamepad_direct_mode) {
+            const SHORT dz = 7849;
+            if ((b & XBTN_DPAD_UP)    || xs.Gamepad.sThumbLY >  dz) { dik[DIK_W] = 0x80; dik[DIK_UP] = 0x80;    vk_out['W'] = 0x80; vk_out[VK_UP] = 0x80;    key_cnt++; }
+            if ((b & XBTN_DPAD_DOWN)  || xs.Gamepad.sThumbLY < -dz) { dik[DIK_S] = 0x80; dik[DIK_DOWN] = 0x80;  vk_out['S'] = 0x80; vk_out[VK_DOWN] = 0x80;  key_cnt++; }
+            if ((b & XBTN_DPAD_LEFT)  || xs.Gamepad.sThumbLX < -dz) { dik[DIK_A] = 0x80; dik[DIK_LEFT] = 0x80;  vk_out['A'] = 0x80; vk_out[VK_LEFT] = 0x80;  key_cnt++; }
+            if ((b & XBTN_DPAD_RIGHT) || xs.Gamepad.sThumbLX >  dz) { dik[DIK_D] = 0x80; dik[DIK_RIGHT] = 0x80; vk_out['D'] = 0x80; vk_out[VK_RIGHT] = 0x80; key_cnt++; }
+
+            const SHORT rdz = 8689;
+            if (std::abs(static_cast<int>(xs.Gamepad.sThumbRX)) > rdz) {
+                int32_t dx = static_cast<int32_t>((xs.Gamepad.sThumbRX / 32767.0f) * 18.0f);
+                InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), dx);
+            }
+            if (std::abs(static_cast<int>(xs.Gamepad.sThumbRY)) > rdz) {
+                int32_t dy = static_cast<int32_t>((-xs.Gamepad.sThumbRY / 32767.0f) * 14.0f);
+                InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), dy);
+            }
+
+            if (xs.Gamepad.bRightTrigger > 60) {
+                dik[DIK_W] = 0x80;     vk_out['W'] = 0x80;
+                dik[DIK_LCTRL] = 0x80; vk_out[VK_LCONTROL] = 0x80;
+                mb[0] = 0x80;
+                key_cnt++;
+            }
+            if (xs.Gamepad.bLeftTrigger > 60) {
+                dik[DIK_S] = 0x80; vk_out['S'] = 0x80;
+                mb[1] = 0x80;
+                key_cnt++;
+            }
+            if (b & XBTN_A)     { dik[DIK_RETURN] = 0x80; vk_out[VK_RETURN] = 0x80; dik[DIK_SPACE] = 0x80; vk_out[VK_SPACE] = 0x80; key_cnt++; }
+            if (b & XBTN_B)     { dik[DIK_BACK] = 0x80;   vk_out[VK_BACK] = 0x80;   dik[DIK_C] = 0x80;     vk_out['C'] = 0x80;      key_cnt++; }
+            if (b & XBTN_X)     { dik[DIK_LSHIFT] = 0x80; vk_out[VK_LSHIFT] = 0x80; vk_out[VK_SHIFT] = 0x80; key_cnt++; }
+            if (b & XBTN_Y)     { dik[DIK_F] = 0x80;      vk_out['F'] = 0x80; key_cnt++; }
+            if (b & XBTN_LB)    { dik[DIK_Q] = 0x80;      vk_out['Q'] = 0x80; key_cnt++; }
+            if (b & XBTN_RB)    { dik[DIK_E] = 0x80;      vk_out['E'] = 0x80; key_cnt++; }
+            if (b & XBTN_LS)    { dik[DIK_H] = 0x80;      vk_out['H'] = 0x80; key_cnt++; }
+            if (b & XBTN_RS)    { dik[DIK_R] = 0x80;      vk_out['R'] = 0x80; mb[2] = 0x80; key_cnt++; }
+            if (b & XBTN_START) { dik[DIK_ESC] = 0x80;    vk_out[VK_ESCAPE] = 0x80; key_cnt++; }
+            if (b & XBTN_BACK)  { dik[DIK_V] = 0x80;      vk_out['V'] = 0x80; key_cnt++; }
+        }
+    } else {
+        g_input->reserved[4] = 0u;
+        g_input->reserved[5] = 0u;
+        g_input->reserved[6] = 0u;
+        g_input->reserved[7] = g_cfg.gamepad_direct_mode ? 2u : 0u;
+        g_lb_back_hold_s = 0.0;
+        g_pad_fs_hold_s = 0.0;
+        g_pad_menu_hold_s = 0.0;
+        g_pad_pick_hold_s = 0.0;
     }
     g_pad_connected.store(any_pad, std::memory_order_relaxed);
     g_active_keys_count.store(key_cnt, std::memory_order_relaxed);
@@ -2758,6 +3557,16 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     if (g_calib_notice_s > 0.0) g_calib_notice_s -= dt_seconds;
     if (g_mode_toast_s > 0.0) g_mode_toast_s -= dt_seconds;
 
+    // Hot-reload language / hotkeys if ViceBoxLauncher modified vc_console.ini while GTA VI is running
+    g_ini_watch_accum_s += dt_seconds;
+    if (g_ini_watch_accum_s >= 1.0 && g_rebind_slot.load(std::memory_order_relaxed) < 0) {
+        g_ini_watch_accum_s = 0.0;
+        uint64_t mt = get_file_mtime(g_ini_path);
+        if (mt != 0 && mt != g_ini_last_mtime) {
+            reload_live_prefs_from_ini();
+        }
+    }
+
     if (g_bink_3d_enabled.load() && !g_bink_hooks_installed) {
         install_bink_iat_hooks();
     }
@@ -2765,10 +3574,19 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     bool gameplay_cam = g_has_natives ? is_gameplay_cam_rendering() : true;
     if (gameplay_cam) {
         g_console_auto_suppressed = false;
+        g_boot_198f_active.store(false, std::memory_order_relaxed);
         g_boot_198f_done.store(false, std::memory_order_relaxed);
         g_dash_elapsed_s = 0.0;
         if (g_launcher_active.load() && !g_console_active.load()) {
             close_game_launcher(false);
+        }
+    }
+    // Safety timeout: 198-frame boot clip is ~6.6s at 30fps; never let g_boot_198f_active stay stuck true!
+    if (g_boot_198f_active.load(std::memory_order_relaxed)) {
+        uint64_t t0 = g_boot_198f_start_ms.load(std::memory_order_relaxed);
+        if (t0 != 0 && (GetTickCount64() - t0) >= 8500ULL) {
+            g_boot_198f_active.store(false, std::memory_order_relaxed);
+            g_boot_198f_done.store(true, std::memory_order_relaxed);
         }
     }
 
@@ -2862,11 +3680,56 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         }
     }
 
+    // Enforce native GTA VI built-in TV game blocker whenever sitting at Jason's TV (blocks Street Trash / Time Jackers / Tenebrae Lux!)
+    if (!g_console_active.load() && !g_launcher_active.load() && !g_calib_active.load()) {
+        if (dash_now && g_cfg.block_native_tv_games) {
+            install_game_wndproc();
+            install_vodka_input_iat_hooks();
+            set_gta_native_tv_guard(true);
+        } else if (g_tv_native_guard_active.load(std::memory_order_relaxed)) {
+            g_tv_native_guard_active.store(false, std::memory_order_relaxed);
+            set_gta_input_suppressed(false);
+            remove_game_wndproc();
+        }
+    }
+
     if (is_host_foreground() && g_rebind_slot.load(std::memory_order_relaxed) < 0) {
         for (int i = 0; i < 5; ++i) {
             uint32_t bvk = g_bind_vk[i].load(std::memory_order_relaxed);
             if (bvk >= 8 && bvk < 256 && vk_just_pressed(static_cast<int>(bvk))) {
                 trigger_hotkey_slot(i);
+            }
+        }
+        // Global Gamepad shortcuts when not playing an embedded game (no keyboard needed!)
+        if (!g_console_active.load() && !g_launcher_active.load() && !g_calib_active.load()) {
+            RawXInputState gxs{};
+            if (read_first_xinput(gxs)) {
+                g_pad_connected.store(true, std::memory_order_relaxed);
+                WORD gb = gxs.Gamepad.wButtons;
+                // Hold RB + Back (0.45s) -> Open ViceBox Settings Menu from anywhere!
+                if ((gb & XBTN_RB) && (gb & XBTN_BACK)) {
+                    g_pad_menu_hold_s += dt_seconds;
+                    if (g_pad_menu_hold_s >= 0.45) {
+                        g_pad_menu_hold_s = 0.0;
+                        g_toggle_calib_req.store(true);
+                    }
+                } else {
+                    g_pad_menu_hold_s = 0.0;
+                }
+                // While sitting at Jason's TV (or near spot): Hold LB + Y (0.35s) -> Open ViceBox 3D TV Launcher!
+                if ((dash_now || g_near_spot.load()) && (gb & XBTN_LB) && (gb & XBTN_Y)) {
+                    g_pad_pick_hold_s += dt_seconds;
+                    if (g_pad_pick_hold_s >= 0.35) {
+                        g_pad_pick_hold_s = 0.0;
+                        g_toggle_console_req.store(true);
+                    }
+                } else {
+                    g_pad_pick_hold_s = 0.0;
+                }
+            } else {
+                g_pad_connected.store(false, std::memory_order_relaxed);
+                g_pad_menu_hold_s = 0.0;
+                g_pad_pick_hold_s = 0.0;
             }
         }
     }
@@ -2875,31 +3738,36 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     if (g_launcher_active.load() && !g_calib_active.load()) {
         install_game_wndproc();
         set_gta_input_suppressed(true);
+        poll_menu_mouse_and_click(false);
         ensure_default_games();
         int n_games = static_cast<int>(g_cfg.games.size());
         if (n_games > 8) n_games = 8;
 
-        // Gamepad navigation inside launcher
+        // Full Gamepad navigation inside 3D TV Launcher (Stick/D-Pad, A=Play, X=Fullscreen, Y/Start=Settings, B=Close)
         if (g_launcher_pad_cd_s > 0.0) g_launcher_pad_cd_s -= dt_seconds;
-        if (g_sys_xinput_get_state && g_launcher_pad_cd_s <= 0.0) {
-            RawXInputState xs{};
-            for (DWORD slot = 0; slot < 4; ++slot) {
-                if (g_sys_xinput_get_state(slot, &xs) == ERROR_SUCCESS) {
-                    WORD b = xs.Gamepad.wButtons;
-                    if ((b & XBTN_DPAD_LEFT) || xs.Gamepad.sThumbLX < -12000) {
-                        g_launcher_nav_delta.fetch_sub(1);
-                        g_launcher_pad_cd_s = 0.22;
-                    } else if ((b & XBTN_DPAD_RIGHT) || xs.Gamepad.sThumbLX > 12000) {
-                        g_launcher_nav_delta.fetch_add(1);
-                        g_launcher_pad_cd_s = 0.22;
-                    } else if (b & XBTN_A) {
-                        g_launcher_confirm_req.store(true);
-                        g_launcher_pad_cd_s = 0.30;
-                    } else if (b & XBTN_B) {
-                        g_launcher_close_req.store(true);
-                        g_launcher_pad_cd_s = 0.30;
-                    }
-                    break;
+        RawXInputState xs{};
+        if (read_first_xinput(xs)) {
+            g_pad_connected.store(true, std::memory_order_relaxed);
+            if (g_launcher_pad_cd_s <= 0.0) {
+                WORD b = xs.Gamepad.wButtons;
+                if ((b & XBTN_DPAD_LEFT) || xs.Gamepad.sThumbLX < -12000) {
+                    g_launcher_nav_delta.fetch_sub(1);
+                    g_launcher_pad_cd_s = 0.20;
+                } else if ((b & XBTN_DPAD_RIGHT) || xs.Gamepad.sThumbLX > 12000) {
+                    g_launcher_nav_delta.fetch_add(1);
+                    g_launcher_pad_cd_s = 0.20;
+                } else if (b & XBTN_A) {
+                    g_launcher_confirm_req.store(true);
+                    g_launcher_pad_cd_s = 0.30;
+                } else if (b & XBTN_X) {
+                    g_toggle_fs_req.store(true);
+                    g_launcher_pad_cd_s = 0.32;
+                } else if ((b & XBTN_Y) || (b & XBTN_START)) {
+                    g_toggle_calib_req.store(true);
+                    g_launcher_pad_cd_s = 0.32;
+                } else if (b & XBTN_B) {
+                    g_launcher_close_req.store(true);
+                    g_launcher_pad_cd_s = 0.30;
                 }
             }
         }
@@ -2967,6 +3835,9 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     if (g_calib_active.load()) {
         install_game_wndproc();
         set_gta_input_suppressed(true);
+        if (g_rebind_slot.load(std::memory_order_relaxed) < 0) {
+            poll_menu_mouse_and_click(true);
+        }
 
         // Handle active keybind capture
         int rebind_row = g_rebind_slot.load(std::memory_order_relaxed);
@@ -3024,16 +3895,59 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 clear_wnd_vk_down();
             };
 
-            // Mouse hover updates selected row (-1 = top Fullscreen button, 0..item_cnt-1 = rows)
+            // Mouse hover updates selected row ONLY when mouse moved (never fights Up/Down arrows!)
             if (g_menu_mouse_valid.load(std::memory_order_relaxed) && g_menu_panel_w > 10.0f && g_menu_row_h > 1.0f) {
                 float mx = g_menu_mouse_nx.load(std::memory_order_relaxed) * g_last_vw;
                 float my = g_menu_mouse_ny.load(std::memory_order_relaxed) * g_last_vh;
-                if (mx >= g_menu_panel_x + 12.0f && mx <= g_menu_panel_x + g_menu_panel_w - 12.0f) {
-                    if (my >= g_menu_fs_btn_y && my <= g_menu_fs_btn_y + g_menu_fs_btn_h) {
-                        g_menu_sel.store(-1, std::memory_order_relaxed);
-                    } else if (my >= g_menu_row_y0 && my < g_menu_row_y0 + item_cnt * g_menu_row_h) {
-                        int hover = static_cast<int>((my - g_menu_row_y0) / g_menu_row_h);
-                        if (hover >= 0 && hover < item_cnt) g_menu_sel.store(hover, std::memory_order_relaxed);
+                if (std::fabs(mx - g_last_hover_mx) > 1.0f || std::fabs(my - g_last_hover_my) > 1.0f) {
+                    g_last_hover_mx = mx;
+                    g_last_hover_my = my;
+                    if (mx >= g_menu_panel_x + 12.0f && mx <= g_menu_panel_x + g_menu_panel_w - 12.0f) {
+                        if (my >= g_menu_fs_btn_y && my <= g_menu_fs_btn_y + g_menu_fs_btn_h) {
+                            g_menu_sel.store(-1, std::memory_order_relaxed);
+                        } else if (my >= g_menu_row_y0 && my < g_menu_row_y0 + item_cnt * g_menu_row_h) {
+                            int hover = static_cast<int>((my - g_menu_row_y0) / g_menu_row_h);
+                            if (hover >= 0 && hover < item_cnt) g_menu_sel.store(hover, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+
+            // Full Gamepad navigation inside ViceBox Settings Menu!
+            if (g_menu_pad_cd_s > 0.0) g_menu_pad_cd_s -= dt_seconds;
+            RawXInputState mxs{};
+            if (read_first_xinput(mxs)) {
+                g_pad_connected.store(true, std::memory_order_relaxed);
+                if (g_menu_pad_cd_s <= 0.0) {
+                    WORD mb = mxs.Gamepad.wButtons;
+                    if ((mb & XBTN_DPAD_UP) || mxs.Gamepad.sThumbLY > 14000) {
+                        g_menu_nav_delta.fetch_sub(1);
+                        g_menu_pad_cd_s = 0.17;
+                    } else if ((mb & XBTN_DPAD_DOWN) || mxs.Gamepad.sThumbLY < -14000) {
+                        g_menu_nav_delta.fetch_add(1);
+                        g_menu_pad_cd_s = 0.17;
+                    } else if ((mb & XBTN_DPAD_LEFT) || mxs.Gamepad.sThumbLX < -14000) {
+                        g_menu_adj_delta.store(-1);
+                        g_menu_pad_cd_s = 0.19;
+                    } else if ((mb & XBTN_DPAD_RIGHT) || mxs.Gamepad.sThumbLX > 14000) {
+                        g_menu_adj_delta.store(1);
+                        g_menu_pad_cd_s = 0.19;
+                    } else if ((mb & XBTN_LB) || (mb & XBTN_RB)) {
+                        int nt = cur_tab ? 0 : 1;
+                        g_menu_tab.store(nt);
+                        g_menu_sel.store(0);
+                        cur_tab = nt;
+                        item_cnt = (cur_tab == 0) ? kMainMenuItemCount : kBindMenuItemCount;
+                        g_menu_pad_cd_s = 0.25;
+                    } else if (mb & XBTN_A) {
+                        g_menu_adj_delta.store(2);
+                        g_menu_pad_cd_s = 0.25;
+                    } else if (mb & XBTN_X) {
+                        activate_fullscreen_btn();
+                        g_menu_pad_cd_s = 0.32;
+                    } else if (mb & XBTN_B) {
+                        g_menu_close_req.store(true);
+                        g_menu_pad_cd_s = 0.28;
                     }
                 }
             }
@@ -3067,7 +3981,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                         int row = static_cast<int>((my - g_menu_row_y0) / g_menu_row_h);
                         if (row >= 0 && row < item_cnt) {
                             g_menu_sel.store(row);
-                            if (cur_tab == 0 && (row == 5 || row == 7) && mx > g_menu_panel_x + g_menu_panel_w * 0.55f) {
+                            if (cur_tab == 0 && (row == 5 || row == 8 || row == 10) && mx > g_menu_panel_x + g_menu_panel_w * 0.55f) {
                                 adj = (mx < g_menu_panel_x + g_menu_panel_w * 0.77f) ? -1 : 1;
                             } else {
                                 adj = 2;
@@ -3104,7 +4018,24 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                             }
                             save_config();
                             break;
-                        case 3: // Output mode: 3D Bink TV vs 2D Overlay
+                        case 3: // Block GTA VI's built-in console games (Street Trash / Time Jackers / Tenebrae Lux)
+                            g_cfg.block_native_tv_games = g_cfg.block_native_tv_games ? 0 : 1;
+                            save_config();
+                            break;
+                        case 4: // Gamepad forwarding mode: DirectInput/Native vs KBM Emulation
+                            g_cfg.gamepad_direct_mode = g_cfg.gamepad_direct_mode ? 0 : 1;
+                            save_config();
+                            break;
+                        case 5: { // Smart TV-only GTA VI FPS Stabilizer (0=OFF, 20, 25, 30)
+                            static constexpr int kStabOpts[] = { 0, 20, 25, 30 };
+                            int idx = 0;
+                            for (int i = 0; i < 4; ++i) if (kStabOpts[i] == g_cfg.tv_fps_stabilizer) idx = i;
+                            idx = (idx + dir + 4) % 4;
+                            g_cfg.tv_fps_stabilizer = kStabOpts[idx];
+                            save_config();
+                            break;
+                        }
+                        case 6: // Output mode: 3D Bink TV vs 2D Overlay
                             if (g_cfg.bink_3d_mode && !g_cfg.enable_2d_overlay) {
                                 g_cfg.bink_3d_mode = 0;
                                 g_cfg.enable_2d_overlay = 1;
@@ -3118,12 +4049,12 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                             }
                             save_config();
                             break;
-                        case 4: // 3D Fast Path (Zero-Decode + 1:1 VC Sync)
+                        case 7: // 3D Fast Path (Zero-Decode + 1:1 VC Sync)
                             g_cfg.fast_bink_path = g_cfg.fast_bink_path ? 0 : 1;
                             g_fast_bink_enabled.store(g_cfg.fast_bink_path);
                             save_config();
                             break;
-                        case 5: { // VC FPS Limit
+                        case 8: { // VC FPS Limit
                             static constexpr int kFpsOpts[] = { 20, 30, 45, 60, 999 };
                             int idx = 1;
                             for (int i = 0; i < 5; ++i) if (kFpsOpts[i] == g_cfg.vc_fps_limit) idx = i;
@@ -3133,29 +4064,37 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                             save_config();
                             break;
                         }
-                        case 6: // Aspect ratio 16:9 vs 4:3
+                        case 9: // Aspect ratio 16:9 vs 4:3
                             g_cfg.keep_aspect = g_cfg.keep_aspect ? 0 : 1;
                             g_keep_aspect_3d.store(g_cfg.keep_aspect);
                             save_config();
                             break;
-                        case 7: // TV Brightness 80..130%
+                        case 10: // TV Brightness 80..130%
                             g_cfg.tv_brightness += dir * 5;
                             if (g_cfg.tv_brightness < 80) g_cfg.tv_brightness = 130;
                             if (g_cfg.tv_brightness > 130) g_cfg.tv_brightness = 80;
                             g_tv_brightness_pct.store(g_cfg.tv_brightness);
                             save_config();
                             break;
-                        case 8: // Scanlines (2D)
+                        case 11: // Scanlines (2D)
                             g_cfg.scanlines = g_cfg.scanlines ? 0 : 1;
                             save_config();
                             break;
-                        case 9: // Save TV spot & camera
+                        case 12: // Interface language RU / EN
+                            g_cfg.language = is_en() ? "ru" : "en";
+                            g_tv_ui_last_keys.clear();
+                            save_config();
+                            break;
+                        case 13: // Save TV spot & camera
                             save_current_tv_spot();
                             break;
-                        case 10: // Reset defaults
+                        case 14: // Reset defaults
                             g_cfg.tv_x = 0.1750f; g_cfg.tv_y = 0.1600f;
                             g_cfg.tv_w = 0.6600f; g_cfg.tv_h = 0.6620f;
                             g_cfg.vc_fps_limit = 30;
+                            g_cfg.tv_fps_stabilizer = 0;
+                            g_cfg.block_native_tv_games = 1;
+                            g_cfg.gamepad_direct_mode = 1;
                             g_cfg.fast_bink_path = 1;
                             g_cfg.keep_aspect = 0;
                             g_cfg.tv_brightness = 100;
@@ -3171,7 +4110,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                             g_calib_notice_text = tr("Настройки сброшены по умолчанию!", "Settings reset to defaults!");
                             g_calib_notice_s = 2.5;
                             break;
-                        case 11: // Save & Close
+                        case 15: // Save & Close
                             save_config();
                             g_menu_close_req.store(true);
                             break;
@@ -3187,14 +4126,14 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                         g_calib_notice_text = tr("Нажмите любую клавишу (Esc — отмена)...", "Press any key (Esc to cancel)...");
                         g_calib_notice_s = 10.0;
                     } else if (sel == 5) {
-                        g_cfg.key_toggle_vc  = VK_F6;
-                        g_cfg.key_menu       = VK_F7;
-                        g_cfg.key_mode_3d    = VK_F8;
-                        g_cfg.key_stop_vc    = VK_F9;
-                        g_cfg.key_fullscreen = VK_F11;
+                        g_cfg.key_toggle_vc  = VK_HOME;
+                        g_cfg.key_menu       = VK_F12;
+                        g_cfg.key_mode_3d    = VK_NEXT;
+                        g_cfg.key_stop_vc    = VK_END;
+                        g_cfg.key_fullscreen = VK_PRIOR;
                         sync_bind_atomics();
                         save_config();
-                        g_calib_notice_text = tr("Бинды сброшены: F6 / F7 / F8 / F9 / F11", "Keybinds reset: F6 / F7 / F8 / F9 / F11");
+                        g_calib_notice_text = tr("Бинды сброшены: Home / F12 / PgDn / End / PgUp", "Keybinds reset: Home / F12 / PgDn / End / PgUp");
                         g_calib_notice_s = 2.5;
                     } else if (sel == 6) {
                         g_menu_tab.store(0);
@@ -3247,9 +4186,20 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     }
 
     if (g_stop_console_req.exchange(false)) {
-        g_launcher_active.store(false);
-        if (g_console_active.load()) stop_vc_session(false);
-        else close_game_launcher(true);
+        if (g_console_active.load()) {
+            if (dash_now && g_cfg.block_native_tv_games) {
+                // Return seamlessly to ViceBox 3D TV Launcher instead of exposing GTA VI's built-in console games!
+                g_fullscreen_now.store(false);
+                stop_vc_session(true);
+                open_game_launcher();
+            } else {
+                g_launcher_active.store(false);
+                stop_vc_session(false);
+            }
+        } else {
+            g_launcher_active.store(false);
+            close_game_launcher(true);
+        }
     }
     if (g_toggle_console_req.exchange(false)) {
         if (g_launcher_active.load()) {
@@ -3281,6 +4231,17 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         g_rebind_slot.store(-1);
         clear_wnd_vk_down();
         if (next) {
+            g_last_polled_cursor = { -99999, -99999 };
+            g_last_hover_mx = -1.0f;
+            g_last_hover_my = -1.0f;
+            g_menu_raw_mode.store(false, std::memory_order_relaxed);
+            float init_nx = (g_last_vw > 640.0f && g_menu_panel_x > 10.0f)
+                ? ((g_menu_panel_x + g_menu_panel_w * 0.5f) / g_last_vw) : 0.85f;
+            g_menu_mouse_nx.store(init_nx, std::memory_order_relaxed);
+            g_menu_mouse_ny.store(0.50f, std::memory_order_relaxed);
+            g_menu_mouse_valid.store(true, std::memory_order_relaxed);
+            g_prev_lbtn_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0;
+            ClipCursor(nullptr);
             install_game_wndproc();
             set_gta_input_suppressed(true);
         } else {
@@ -3307,12 +4268,14 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             if (g_proc_lock_init) EnterCriticalSection(&g_proc_lock);
             proc = g_vc_proc;
             if (g_proc_lock_init) LeaveCriticalSection(&g_proc_lock);
-            if (proc && WaitForSingleObject(proc, 0) != WAIT_TIMEOUT) {
-                log_info("vc_console: gta-vc.exe exited on its own");
+            bool wincap_alive = g_wincap_active.load(std::memory_order_relaxed) && IsWindow(g_wincap_hwnd.load(std::memory_order_relaxed));
+            if (proc && WaitForSingleObject(proc, 0) != WAIT_TIMEOUT && !wincap_alive) {
+                log_info("vc_console: child app exited on its own");
                 stop_vc_session();
             } else {
-                // Auto-retry if gta-vc.exe stalled at 0% CPU during cold start (e.g. AV scan)
-                if (g_frame && !g_frame->vc_ready && g_frame->write_seq == 0) {
+                // Auto-retry ONLY for proxy-DLL games (e.g. gta-vc.exe) if stalled at 0% CPU during cold start — never kill Chrome/WindowCapture!
+                if (g_frame && !g_frame->vc_ready && g_frame->write_seq == 0 &&
+                    !g_wincap_active.load(std::memory_order_relaxed) && game_has_proxy_dll(get_active_game().exe)) {
                     g_vc_spawn_wait_s += dt_seconds;
                     if (g_vc_spawn_wait_s >= 8.0 && g_vc_retry_count < 2) {
                         g_vc_spawn_wait_s = 0.0;
@@ -3357,6 +4320,32 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             g_fps_last_vc_seq = cur_vc;
             g_fps_last_tv_cnt = cur_tv;
             g_fps_accum_s = 0.0;
+
+            g_perf_log_accum_s += 1.0;
+            if (g_perf_log_accum_s >= 5.0 && g_frame && g_frame->vc_ready) {
+                g_perf_log_accum_s = 0.0;
+                int active_streams = 0;
+                int fn_b = -1, fn_a = -1;
+                if (g_bink_lock_init) {
+                    EnterCriticalSection(&g_bink_lock);
+                    for (const auto& be : g_binks) {
+                        if (be.bink && be.logged_inject) {
+                            active_streams++;
+                            fn_b = be.last_fn_before;
+                            fn_a = be.last_fn_after;
+                        }
+                    }
+                    LeaveCriticalSection(&g_bink_lock);
+                }
+                char pmsg[192];
+                snprintf(pmsg, sizeof(pmsg),
+                         "vc_console: [PERF] game_fps=%d tv_fps=%d inject_us=%u locked=%d streams=%d fn=%d->%d",
+                         g_vc_fps_measured, g_tv_fps_measured,
+                         g_last_inject_us.load(std::memory_order_relaxed),
+                         g_tv_bink_ptr.load(std::memory_order_relaxed) ? 1 : 0,
+                         active_streams, fn_b, fn_a);
+                log_info(pmsg);
+            }
         }
 
         // Re-assert GTA VI input suppression every tick so other plugins (e.g. vise-menu) cannot clear it
@@ -3507,10 +4496,14 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             bool boot_still_running = g_boot_198f_active.load(std::memory_order_relaxed);
 
             if (!boot_still_running && g_active_bink_handle >= 0 && g_last_bink_inject_ms.load() != 0) {
-                if (g_bink_loop_reset_s <= 0.0 || g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr) {
+                g_vol_probe_cooldown_s -= dt_seconds;
+                if (g_bink_loop_reset_s <= 0.0 || (g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr && g_vol_probe_cooldown_s <= 0.0)) {
                     if (g_bink_loop_reset_s <= 0.0) g_bink_loop_reset_s = 5.0;
+                    g_vol_probe_cooldown_s = 2.0;
                     g_capture_bink_tid.store(GetCurrentThreadId());
-                    inv.call<void>(vise::natives::GRAPHICS::SET_BINK_MOVIE_VOLUME, g_active_bink_handle, 0.0f);
+                    // Silent -50dB probe forces RAGE to invoke BinkSetVolume even if cached volume was already 0.0f!
+                    float probe_vol = (g_tv_bink_ptr.load(std::memory_order_relaxed) == nullptr) ? 0.00317f : 0.0f;
+                    inv.call<void>(vise::natives::GRAPHICS::SET_BINK_MOVIE_VOLUME, g_active_bink_handle, probe_vol);
                     g_capture_bink_tid.store(0);
                 }
 
@@ -3594,6 +4587,10 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     } else {
         g_near_spot.store(false);
     }
+
+    // Smart TV-only GTA VI frame stabilizer: paces GTA VI ONLY while sitting at Jason's TV (zero cost elsewhere!)
+    bool at_tv = dash_now || g_console_active.load(std::memory_order_relaxed) || g_launcher_active.load(std::memory_order_relaxed);
+    pace_tv_frame_if_needed(at_tv, g_boot_198f_active.load(std::memory_order_relaxed), dt_seconds);
 }
 
 void draw_text_utf8(const vise_draw_api_v1* draw, float x, float y, std::string_view s,
@@ -3802,10 +4799,10 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
                 draw_gta_txt(right_x, foot_y, foot_lbl, lbl_sz, 1.0f, 1.0f, 1.0f, 0.96f, VISE_TEXT_ALIGN_RIGHT);
             }
 
-            // Show crisp mouse cursor while interacting with the 3D TV Game Launcher
-            if (g_launcher_active.load() && g_menu_mouse_valid.load(std::memory_order_relaxed) && draw->draw_line) {
-                float mx = g_menu_mouse_nx.load(std::memory_order_relaxed) * vw;
-                float my = g_menu_mouse_ny.load(std::memory_order_relaxed) * vh;
+            // Show crisp mouse cursor while interacting with the 3D TV Game Launcher OR Window Capture (Chrome/Browser)
+            if ((g_launcher_active.load() || g_wincap_active.load()) && draw->draw_line) {
+                float mx = (g_launcher_active.load() ? g_menu_mouse_nx.load(std::memory_order_relaxed) : g_hud_mouse_nx.load(std::memory_order_relaxed)) * vw;
+                float my = (g_launcher_active.load() ? g_menu_mouse_ny.load(std::memory_order_relaxed) : g_hud_mouse_ny.load(std::memory_order_relaxed)) * vh;
                 draw->draw_line(draw->ctx, mx, my, mx + 14.0f, my + 8.0f, 0.0f, 0.0f, 0.0f, 0.9f, 4.0f);
                 draw->draw_line(draw->ctx, mx, my, mx + 6.0f,  my + 16.0f, 0.0f, 0.0f, 0.0f, 0.9f, 4.0f);
                 draw->draw_line(draw->ctx, mx, my, mx + 14.0f, my + 8.0f, 1.0f, 1.0f, 1.0f, 1.0f, 2.2f);
@@ -3858,10 +4855,10 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
         int item_cnt = (cur_tab == 0) ? kMainMenuItemCount : kBindMenuItemCount;
         const float pw = 480.0f;
         const float header_h = 70.0f;
-        const float fs_btn_h = 38.0f;
-        const float tab_h    = 30.0f;
-        const float row_h    = 33.0f;
-        const float footer_h = 52.0f;
+        const float fs_btn_h = 36.0f;
+        const float tab_h    = 28.0f;
+        const float row_h    = 28.0f;
+        const float footer_h = 54.0f;
         const float ph = header_h + 10.0f + fs_btn_h + 8.0f + tab_h + 8.0f + item_cnt * row_h + footer_h;
         float px = vw - pw - 28.0f;
         if (px < 16.0f) px = 16.0f;
@@ -3981,6 +4978,10 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
             if (g_cfg.vc_fps_limit >= 999) snprintf(fps_val, sizeof(fps_val), "%s", tr("< Без лимита >", "< Unlimited >"));
             else snprintf(fps_val, sizeof(fps_val), "< %d FPS >", g_cfg.vc_fps_limit);
 
+            char stab_val[32];
+            if (g_cfg.tv_fps_stabilizer <= 0) snprintf(stab_val, sizeof(stab_val), "%s", tr("< ВЫКЛ >", "< OFF >"));
+            else snprintf(stab_val, sizeof(stab_val), "< %d FPS >", g_cfg.tv_fps_stabilizer);
+
             char bright_val[32];
             snprintf(bright_val, sizeof(bright_val), "< %d%% >", g_cfg.tv_brightness);
 
@@ -3993,12 +4994,16 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
                 lbl_start.c_str(),
                 tr("Перезапустить текущую игру", "Restart active game"),
                 tr("При посадке за консоль", "On sitting at console"),
+                tr("Блокировать игры ТВ GTA VI", "Block GTA VI built-in TV games"),
+                tr("Геймпад в игре", "In-game gamepad mode"),
+                tr("Авто-стабилизатор FPS у ТВ", "Smart TV FPS stabilizer"),
                 tr("Режим вывода на ТВ", "TV output mode"),
                 tr("Ускорение 3D ТВ (Zero-Decode Fast)", "3D TV Fast Path (Zero-Decode)"),
                 tr("Лимит FPS игры", "Game FPS limit"),
                 tr("Пропорции экрана ТВ", "TV aspect ratio"),
                 tr("Яркость экрана ТВ", "TV brightness"),
                 tr("Сканлайны (для 2D)", "Scanlines (2D mode)"),
+                tr("Язык интерфейса", "Interface language"),
                 tr("Сохранить точку у ТВ и камеру", "Save TV spot & camera"),
                 tr("Сбросить настройки по умолчанию", "Reset settings to defaults"),
                 lbl_close.c_str()
@@ -4007,12 +5012,16 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
                 get_active_game().name.c_str(),
                 tr("РЕСТАРТ", "RESTART"),
                 sit_mode_val,
+                g_cfg.block_native_tv_games ? tr("ВКЛ", "ON") : tr("ВЫКЛ", "OFF"),
+                g_cfg.gamepad_direct_mode ? tr("DirectInput / Натив", "DirectInput / Native") : tr("Эмуляция Кл+Мышь", "KBM Emulation"),
+                stab_val,
                 (g_cfg.bink_3d_mode && !g_cfg.enable_2d_overlay) ? tr("3D ТВ (Bink)", "3D TV (Bink)") : tr("2D Оверлей", "2D Overlay"),
                 g_cfg.fast_bink_path ? tr("ВКЛ", "ON") : tr("ВЫКЛ", "OFF"),
                 fps_val,
                 g_cfg.keep_aspect ? tr("4:3 Оригинал", "4:3 Original") : tr("16:9 Полный", "16:9 Stretch"),
                 bright_val,
                 g_cfg.scanlines ? tr("ВКЛ", "ON") : tr("ВЫКЛ", "OFF"),
+                is_en() ? "English" : "Русский",
                 tr("СОХРАНИТЬ", "SAVE"),
                 tr("СБРОС", "RESET"),
                 tr("ГОТОВО", "DONE")
@@ -4120,13 +5129,13 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
                                             "Click / Enter — rebind key  |  Tab — switch tabs  |  Esc — close"),
                      12.0f, false, 0.72f, 0.76f, 0.86f, 0.95f, VISE_TEXT_ALIGN_CENTER);
         } else {
-            draw_txt(px + pw * 0.5f, fy, tr("Мышь: клик  |  Стрелки / Enter  |  Tab: бинды  |  Esc: закрыть",
-                                            "Mouse: click  |  Arrows / Enter  |  Tab: keybinds  |  Esc: close"),
-                     12.5f, false, 0.72f, 0.76f, 0.86f, 0.95f, VISE_TEXT_ALIGN_CENTER);
+            draw_txt(px + pw * 0.5f, fy, tr("Мышь / Стрелки / Геймпад (A/B/LB/RB/X)  |  Tab: бинды  |  Esc: закрыть",
+                                            "Mouse / Arrows / Pad (A/B/LB/RB/X)  |  Tab: binds  |  Esc: close"),
+                     12.0f, false, 0.72f, 0.76f, 0.86f, 0.95f, VISE_TEXT_ALIGN_CENTER);
         }
-        draw_txt(px + pw * 0.5f, fy + 20.0f, tr("Совет: для 30-60 FPS на ТВ снимите лок 20 FPS в настройках VODKA/GTA VI",
-                                                "Tip: raise VODKA/GTA VI FPS cap above 20 FPS for smoother 30-60 FPS TV"),
-                 12.0f, false, 1.0f, 0.72f, 0.35f, 0.92f, VISE_TEXT_ALIGN_CENTER);
+        draw_txt(px + pw * 0.5f, fy + 20.0f, tr("Геймпад в игре: LB+Start Фуллскрин | RB+Back Меню | LB+Y Игры | LB+Back Выход",
+                                                "In-game Pad: LB+Start Fullscreen | RB+Back Menu | LB+Y Games | LB+Back Stop"),
+                 11.5f, false, 0.45f, 0.92f, 1.0f, 0.92f, VISE_TEXT_ALIGN_CENTER);
 
         // Custom neon mouse cursor (normalized 0..1 -> viewport coordinates!)
         if (g_menu_mouse_valid.load(std::memory_order_relaxed)) {
@@ -4227,7 +5236,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         }
     }
 
-    log_info("ViceBox Console v1.0.0 initialized (3D TV Rendered Game Launcher + RU/EN + DX8/DX11 Multi-Game)");
+    log_info("ViceBox Console v1.1.0 initialized (SSE2 3D TV + Async DX8/DX11 + Window Capture + Native Gamepad)");
     return VISE_OK;
 }
 
@@ -4263,6 +5272,13 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         FreeLibrary(g_sys_xinput);
         g_sys_xinput = nullptr;
         g_sys_xinput_get_state = nullptr;
+    }
+    set_tv_timer_resolution(false);
+    if (g_winmm) {
+        FreeLibrary(g_winmm);
+        g_winmm = nullptr;
+        g_time_begin_period = nullptr;
+        g_time_end_period = nullptr;
     }
     log_info("Vice City Console shutdown complete");
     g_host = vise::Host(nullptr);

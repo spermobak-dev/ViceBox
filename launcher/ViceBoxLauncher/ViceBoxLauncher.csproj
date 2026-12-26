@@ -8,9 +8,15 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>ViceBoxLauncher</AssemblyName>
     <RootNamespace>ViceBoxLauncher</RootNamespace>
-    <Version>1.0.0</Version>
+    <ApplicationIcon>Assets\vicebox.ico</ApplicationIcon>
+    <Version>1.1.0</Version>
     <Product>ViceBox — GTA VI 3D TV Console Launcher</Product>
     <Description>Modern GUI launcher and mod manager for running PC games on Jason's 3D TV in GTA VI (VODKA + VISE).</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\vicebox.png" />
+    <Resource Include="Assets\vicebox.ico" />
+  </ItemGroup>
 
 </Project>

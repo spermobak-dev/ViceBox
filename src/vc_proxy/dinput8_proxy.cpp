@@ -38,10 +38,57 @@ struct DIMOUSESTATE2_8 {
     BYTE rgbButtons[8];
 };
 
+// DirectInput8 Joystick state structures (exact x86 binary layout: 80 bytes & 272 bytes)
+struct DIJOYSTATE8 {
+    LONG  lX;
+    LONG  lY;
+    LONG  lZ;
+    LONG  lRx;
+    LONG  lRy;
+    LONG  lRz;
+    LONG  rglSlider[2];
+    DWORD rgdwPOV[4];
+    BYTE  rgbButtons[32];
+};
+static_assert(sizeof(DIJOYSTATE8) == 80, "DIJOYSTATE8 size mismatch");
+
+struct DIJOYSTATE2_8 {
+    LONG  lX;
+    LONG  lY;
+    LONG  lZ;
+    LONG  lRx;
+    LONG  lRy;
+    LONG  lRz;
+    LONG  rglSlider[2];
+    DWORD rgdwPOV[4];
+    BYTE  rgbButtons[128];
+    LONG  lVX, lVY, lVZ, lVRx, lVRy, lVRz;
+    LONG  rglVSlider[2];
+    LONG  lAX, lAY, lAZ, lARx, lARy, lARz;
+    LONG  rglASlider[2];
+    LONG  lFX, lFY, lFZ, lFRx, lFRy, lFRz;
+    LONG  rglFSlider[2];
+};
+static_assert(sizeof(DIJOYSTATE2_8) == 272, "DIJOYSTATE2_8 size mismatch");
+
+struct DIPROPHEADER8 {
+    DWORD dwSize;
+    DWORD dwHeaderSize;
+    DWORD dwObj;
+    DWORD dwHow;
+};
+
+struct DIPROPRANGE8 {
+    DIPROPHEADER8 diph;
+    LONG lMin;
+    LONG lMax;
+};
+
 enum DevKind : int {
     DEV_UNKNOWN = 0,
     DEV_KEYBOARD = 1,
     DEV_MOUSE = 2,
+    DEV_JOYSTICK = 3,
 };
 
 struct TrackedDevice {
@@ -50,6 +97,8 @@ struct TrackedDevice {
     uint8_t prev_keys[256];
     uint8_t prev_btns[8];
     DWORD seq;
+    LONG axis_min;
+    LONG axis_max;
 };
 
 typedef HRESULT (WINAPI *PFN_DI8Create)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
@@ -59,6 +108,7 @@ typedef HRESULT (WINAPI *PFN_DllReg)(void);
 typedef const void* (WINAPI *PFN_GetdfDIJoystick)(void);
 
 typedef HRESULT (WINAPI *PFN_CreateDevice)(void*, REFGUID, void**, LPUNKNOWN);
+typedef HRESULT (WINAPI *PFN_SetProperty)(void*, REFGUID, const DIPROPHEADER8*);
 typedef HRESULT (WINAPI *PFN_Acquire)(void*);
 typedef HRESULT (WINAPI *PFN_Unacquire)(void*);
 typedef HRESULT (WINAPI *PFN_Poll)(void*);
@@ -85,6 +135,7 @@ bool g_lock_init = false;
 TrackedDevice g_devs[16] = {};
 
 PFN_CreateDevice g_orig_CreateDevice = nullptr;
+PFN_SetProperty g_orig_SetProperty = nullptr;
 PFN_Acquire g_orig_Acquire = nullptr;
 PFN_Unacquire g_orig_Unacquire = nullptr;
 PFN_Poll g_orig_Poll = nullptr;
@@ -170,6 +221,8 @@ void track_device(void* ptr, DevKind kind) {
             d.kind = kind;
             memset(d.prev_keys, 0, sizeof(d.prev_keys));
             memset(d.prev_btns, 0, sizeof(d.prev_btns));
+            d.axis_min = 0;
+            d.axis_max = 65535;
             LeaveCriticalSection(&g_lock);
             return;
         }
@@ -181,15 +234,115 @@ void track_device(void* ptr, DevKind kind) {
             memset(d.prev_keys, 0, sizeof(d.prev_keys));
             memset(d.prev_btns, 0, sizeof(d.prev_btns));
             d.seq = 1;
+            d.axis_min = 0;
+            d.axis_max = 65535;
             break;
         }
     }
     LeaveCriticalSection(&g_lock);
 }
 
-HRESULT WINAPI hook_Acquire(void*) { return DI_OK_VAL; }
+void fill_neutral_joystick(DWORD cbData, LPVOID lpvData, LONG axis_min, LONG axis_max) {
+    memset(lpvData, 0, cbData);
+    LONG center = (axis_min + axis_max) / 2;
+    if (cbData >= sizeof(DIJOYSTATE8)) {
+        auto* js = reinterpret_cast<DIJOYSTATE8*>(lpvData);
+        js->lX = center; js->lY = center; js->lZ = center;
+        js->lRx = center; js->lRy = center; js->lRz = center;
+        js->rglSlider[0] = center; js->rglSlider[1] = center;
+        js->rgdwPOV[0] = 0xFFFFFFFFu; js->rgdwPOV[1] = 0xFFFFFFFFu;
+        js->rgdwPOV[2] = 0xFFFFFFFFu; js->rgdwPOV[3] = 0xFFFFFFFFu;
+    }
+}
+
+void fill_joystick_from_ipc(DWORD cbData, LPVOID lpvData, LONG axis_min, LONG axis_max) {
+    fill_neutral_joystick(cbData, lpvData, axis_min, axis_max);
+    if (!g_input || !g_input->active || (g_input->reserved[7] & 1u) == 0 || cbData < sizeof(DIJOYSTATE8)) return;
+
+    uint32_t r4 = g_input->reserved[4];
+    uint32_t r5 = g_input->reserved[5];
+    uint32_t r6 = g_input->reserved[6];
+    uint16_t btns = static_cast<uint16_t>(r4 & 0xFFFFu);
+    uint8_t lt = static_cast<uint8_t>((r4 >> 16) & 0xFFu);
+    uint8_t rt = static_cast<uint8_t>((r4 >> 24) & 0xFFu);
+    int16_t lx = static_cast<int16_t>(r5 & 0xFFFFu);
+    int16_t ly = static_cast<int16_t>((r5 >> 16) & 0xFFFFu);
+    int16_t rx = static_cast<int16_t>(r6 & 0xFFFFu);
+    int16_t ry = static_cast<int16_t>((r6 >> 16) & 0xFFFFu);
+
+    auto scale_axis = [&](int32_t v) -> LONG {
+        double norm = (static_cast<double>(v) + 32768.0) / 65535.0;
+        if (norm < 0.0) norm = 0.0;
+        if (norm > 1.0) norm = 1.0;
+        return axis_min + static_cast<LONG>(norm * static_cast<double>(axis_max - axis_min) + 0.5);
+    };
+
+    auto* js = reinterpret_cast<DIJOYSTATE8*>(lpvData);
+    js->lX  = scale_axis(lx);
+    js->lY  = scale_axis(-static_cast<int32_t>(ly)); // DirectInput Y is inverted vs XInput
+    js->lRx = scale_axis(rx);
+    js->lRy = scale_axis(-static_cast<int32_t>(ry));
+    // Combined triggers on Z axis (standard Xbox DirectInput layout)
+    int32_t z_val = (static_cast<int32_t>(lt) - static_cast<int32_t>(rt)) * 128;
+    js->lZ  = scale_axis(z_val);
+    js->lRz = js->lRy;
+
+    // D-Pad -> POV hat (hundredths of a degree, 0=N, 9000=E, 18000=S, 27000=W)
+    bool du = (btns & 0x0001u) != 0;
+    bool dd = (btns & 0x0002u) != 0;
+    bool dl = (btns & 0x0004u) != 0;
+    bool dr = (btns & 0x0008u) != 0;
+    if (du && dr)      js->rgdwPOV[0] = 4500u;
+    else if (dd && dr) js->rgdwPOV[0] = 13500u;
+    else if (dd && dl) js->rgdwPOV[0] = 22500u;
+    else if (du && dl) js->rgdwPOV[0] = 31500u;
+    else if (du)       js->rgdwPOV[0] = 0u;
+    else if (dr)       js->rgdwPOV[0] = 9000u;
+    else if (dd)       js->rgdwPOV[0] = 18000u;
+    else if (dl)       js->rgdwPOV[0] = 27000u;
+
+    // Standard Xbox DirectInput button numbering (0=A, 1=B, 2=X, 3=Y, 4=LB, 5=RB, 6=Back, 7=Start, 8=LS, 9=RS)
+    js->rgbButtons[0] = (btns & 0x1000u) ? 0x80 : 0; // A
+    js->rgbButtons[1] = (btns & 0x2000u) ? 0x80 : 0; // B
+    js->rgbButtons[2] = (btns & 0x4000u) ? 0x80 : 0; // X
+    js->rgbButtons[3] = (btns & 0x8000u) ? 0x80 : 0; // Y
+    js->rgbButtons[4] = (btns & 0x0100u) ? 0x80 : 0; // LB
+    js->rgbButtons[5] = (btns & 0x0200u) ? 0x80 : 0; // RB
+    js->rgbButtons[6] = (btns & 0x0020u) ? 0x80 : 0; // Back
+    js->rgbButtons[7] = (btns & 0x0010u) ? 0x80 : 0; // Start
+    js->rgbButtons[8] = (btns & 0x0040u) ? 0x80 : 0; // LS
+    js->rgbButtons[9] = (btns & 0x0080u) ? 0x80 : 0; // RS
+}
+
+HRESULT WINAPI hook_SetProperty(void* self, REFGUID rguidProp, const DIPROPHEADER8* pdiph) {
+    // DIPROP_RANGE == MAKEINTRESOURCE(4) (pointer value 4)
+    if (reinterpret_cast<uintptr_t>(&rguidProp) == 4u && pdiph && pdiph->dwSize >= sizeof(DIPROPRANGE8)) {
+        if (TrackedDevice* dev = find_device(self)) {
+            const auto* rng = reinterpret_cast<const DIPROPRANGE8*>(pdiph);
+            if (rng->lMax > rng->lMin) {
+                dev->axis_min = rng->lMin;
+                dev->axis_max = rng->lMax;
+            }
+        }
+    }
+    return g_orig_SetProperty ? g_orig_SetProperty(self, rguidProp, pdiph) : DI_OK_VAL;
+}
+
+HRESULT WINAPI hook_Acquire(void* self) {
+    TrackedDevice* dev = find_device(self);
+    if (dev && dev->kind == DEV_JOYSTICK && g_orig_Acquire) {
+        g_orig_Acquire(self);
+    }
+    return DI_OK_VAL;
+}
 HRESULT WINAPI hook_Unacquire(void*) { return DI_OK_VAL; }
-HRESULT WINAPI hook_Poll(void*) { return DI_OK_VAL; }
+HRESULT WINAPI hook_Poll(void* self) {
+    TrackedDevice* dev = find_device(self);
+    if (dev && dev->kind == DEV_JOYSTICK && g_orig_Poll) {
+        g_orig_Poll(self);
+    }
+    return DI_OK_VAL;
+}
 
 HRESULT WINAPI hook_SetCoop(void* self, HWND hwnd, DWORD flags) {
     flags &= ~(DISCL_EXCLUSIVE_VAL | DISCL_FOREGROUND_VAL);
@@ -232,6 +385,29 @@ HRESULT WINAPI hook_GetDeviceState(void* self, DWORD cbData, LPVOID lpvData) {
                 memcpy(ms->rgbButtons, g_input->mouse_buttons, 4);
             }
         }
+        return DI_OK_VAL;
+    }
+
+    if (kind == DEV_JOYSTICK || (kind == DEV_UNKNOWN && (cbData == sizeof(DIJOYSTATE8) || cbData == sizeof(DIJOYSTATE2_8)))) {
+        LONG amin = dev ? dev->axis_min : 0;
+        LONG amax = dev ? dev->axis_max : 65535;
+        if (!g_input || !g_input->active) {
+            fill_neutral_joystick(cbData, lpvData, amin, amax);
+            return DI_OK_VAL;
+        }
+        // Try genuine hardware DirectInput8 first (with DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)!
+        if (g_orig_GetDeviceState) {
+            if (g_orig_Poll) g_orig_Poll(self);
+            HRESULT hr = g_orig_GetDeviceState(self, cbData, lpvData);
+            if (FAILED(hr) && g_orig_Acquire) {
+                g_orig_Acquire(self);
+                if (g_orig_Poll) g_orig_Poll(self);
+                hr = g_orig_GetDeviceState(self, cbData, lpvData);
+            }
+            if (SUCCEEDED(hr)) return DI_OK_VAL;
+        }
+        // Fallback: synthesize exact DirectInput8 joystick state from IPC raw XInput
+        fill_joystick_from_ipc(cbData, lpvData, amin, amax);
         return DI_OK_VAL;
     }
 
@@ -304,26 +480,26 @@ HRESULT WINAPI hook_GetDeviceData(void* self, DWORD cbObjectData, DIDEVICEOBJECT
 HRESULT WINAPI hook_CreateDevice(void* self, REFGUID rguid, void** ppDev, LPUNKNOWN pUnk) {
     HRESULT hr = g_orig_CreateDevice(self, rguid, ppDev, pUnk);
     if (SUCCEEDED(hr) && ppDev && *ppDev) {
-        DevKind kind = DEV_UNKNOWN;
+        DevKind kind = DEV_JOYSTICK;
         if (IsEqualGUID(rguid, kGUID_SysKeyboard)) kind = DEV_KEYBOARD;
         else if (IsEqualGUID(rguid, kGUID_SysMouse)) kind = DEV_MOUSE;
         track_device(*ppDev, kind);
 
-        if (kind == DEV_KEYBOARD || kind == DEV_MOUSE) {
-            void* o;
-            o = patch_vtable_slot(*ppDev, 7, reinterpret_cast<void*>(hook_Acquire));
-            if (o && o != reinterpret_cast<void*>(hook_Acquire) && !g_orig_Acquire) g_orig_Acquire = reinterpret_cast<PFN_Acquire>(o);
-            o = patch_vtable_slot(*ppDev, 8, reinterpret_cast<void*>(hook_Unacquire));
-            if (o && o != reinterpret_cast<void*>(hook_Unacquire) && !g_orig_Unacquire) g_orig_Unacquire = reinterpret_cast<PFN_Unacquire>(o);
-            o = patch_vtable_slot(*ppDev, 9, reinterpret_cast<void*>(hook_GetDeviceState));
-            if (o && o != reinterpret_cast<void*>(hook_GetDeviceState) && !g_orig_GetDeviceState) g_orig_GetDeviceState = reinterpret_cast<PFN_GetDeviceState>(o);
-            o = patch_vtable_slot(*ppDev, 10, reinterpret_cast<void*>(hook_GetDeviceData));
-            if (o && o != reinterpret_cast<void*>(hook_GetDeviceData) && !g_orig_GetDeviceData) g_orig_GetDeviceData = reinterpret_cast<PFN_GetDeviceData>(o);
-            o = patch_vtable_slot(*ppDev, 13, reinterpret_cast<void*>(hook_SetCoop));
-            if (o && o != reinterpret_cast<void*>(hook_SetCoop) && !g_orig_SetCoop) g_orig_SetCoop = reinterpret_cast<PFN_SetCoop>(o);
-            o = patch_vtable_slot(*ppDev, 25, reinterpret_cast<void*>(hook_Poll));
-            if (o && o != reinterpret_cast<void*>(hook_Poll) && !g_orig_Poll) g_orig_Poll = reinterpret_cast<PFN_Poll>(o);
-        }
+        void* o;
+        o = patch_vtable_slot(*ppDev, 6, reinterpret_cast<void*>(hook_SetProperty));
+        if (o && o != reinterpret_cast<void*>(hook_SetProperty) && !g_orig_SetProperty) g_orig_SetProperty = reinterpret_cast<PFN_SetProperty>(o);
+        o = patch_vtable_slot(*ppDev, 7, reinterpret_cast<void*>(hook_Acquire));
+        if (o && o != reinterpret_cast<void*>(hook_Acquire) && !g_orig_Acquire) g_orig_Acquire = reinterpret_cast<PFN_Acquire>(o);
+        o = patch_vtable_slot(*ppDev, 8, reinterpret_cast<void*>(hook_Unacquire));
+        if (o && o != reinterpret_cast<void*>(hook_Unacquire) && !g_orig_Unacquire) g_orig_Unacquire = reinterpret_cast<PFN_Unacquire>(o);
+        o = patch_vtable_slot(*ppDev, 9, reinterpret_cast<void*>(hook_GetDeviceState));
+        if (o && o != reinterpret_cast<void*>(hook_GetDeviceState) && !g_orig_GetDeviceState) g_orig_GetDeviceState = reinterpret_cast<PFN_GetDeviceState>(o);
+        o = patch_vtable_slot(*ppDev, 10, reinterpret_cast<void*>(hook_GetDeviceData));
+        if (o && o != reinterpret_cast<void*>(hook_GetDeviceData) && !g_orig_GetDeviceData) g_orig_GetDeviceData = reinterpret_cast<PFN_GetDeviceData>(o);
+        o = patch_vtable_slot(*ppDev, 13, reinterpret_cast<void*>(hook_SetCoop));
+        if (o && o != reinterpret_cast<void*>(hook_SetCoop) && !g_orig_SetCoop) g_orig_SetCoop = reinterpret_cast<PFN_SetCoop>(o);
+        o = patch_vtable_slot(*ppDev, 25, reinterpret_cast<void*>(hook_Poll));
+        if (o && o != reinterpret_cast<void*>(hook_Poll) && !g_orig_Poll) g_orig_Poll = reinterpret_cast<PFN_Poll>(o);
     }
     return hr;
 }

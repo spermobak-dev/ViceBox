@@ -7,7 +7,8 @@ public enum ProxyKind
 {
     Auto = 0,
     DirectX8_x86 = 1,
-    DirectX11_x64 = 2
+    DirectX11_x64 = 2,
+    WindowCapture = 3
 }
 
 public class GameItem
@@ -62,13 +63,16 @@ public class ModConfig
     public int VcFpsLimit { get; set; } = 30;
     public int FastBinkPath { get; set; } = 1;
     public int TvBrightness { get; set; } = 100;
+    public int TvFpsStabilizer { get; set; } = 0;
+    public int BlockNativeTvGames { get; set; } = 1;
+    public int GamepadDirectMode { get; set; } = 1;
 
-    // Keybinds (Win32 VK codes)
-    public uint KeyToggleVc { get; set; } = 117;   // F6
-    public uint KeyMenu { get; set; } = 118;       // F7
-    public uint KeyMode3d { get; set; } = 119;     // F8
-    public uint KeyStopVc { get; set; } = 120;     // F9
-    public uint KeyFullscreen { get; set; } = 122; // F11
+    // Keybinds (Win32 VK codes — conflict-free with VODKA & VISE)
+    public uint KeyToggleVc { get; set; } = 36;    // Home
+    public uint KeyMenu { get; set; } = 123;       // F12
+    public uint KeyMode3d { get; set; } = 34;      // PgDn
+    public uint KeyStopVc { get; set; } = 35;      // End
+    public uint KeyFullscreen { get; set; } = 33;  // PgUp
 }
 
 public class LauncherPrefs

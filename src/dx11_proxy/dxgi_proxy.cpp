@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#include <emmintrin.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <stdint.h>
@@ -52,7 +53,9 @@ PFN_ResizeBuffers          g_orig_ResizeBuffers = nullptr;
 IDXGISwapChain*      g_swapchain = nullptr;
 ID3D11Device*        g_d3d11_dev = nullptr;
 ID3D11DeviceContext* g_d3d11_ctx = nullptr;
-ID3D11Texture2D*     g_staging = nullptr;
+ID3D11Texture2D*     g_staging[2] = { nullptr, nullptr };
+bool                 g_staging_ready[2] = { false, false };
+int                  g_staging_idx = 0;
 ID3D11Texture2D*     g_resolve = nullptr;
 UINT                 g_staging_w = 0;
 UINT                 g_staging_h = 0;
@@ -627,7 +630,11 @@ DWORD WINAPI input_pump_thread(LPVOID) {
 }
 
 void release_staging() {
-    if (g_staging) { g_staging->Release(); g_staging = nullptr; }
+    for (int i = 0; i < 2; ++i) {
+        if (g_staging[i]) { g_staging[i]->Release(); g_staging[i] = nullptr; }
+        g_staging_ready[i] = false;
+    }
+    g_staging_idx = 0;
     if (g_resolve) { g_resolve->Release(); g_resolve = nullptr; }
     g_staging_w = 0;
     g_staging_h = 0;
@@ -651,7 +658,7 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
         return;
     }
 
-    if (!g_staging || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
+    if (!g_staging[0] || !g_staging[1] || g_staging_w != desc.Width || g_staging_h != desc.Height || g_staging_fmt != desc.Format) {
         release_staging();
         D3D11_TEXTURE2D_DESC sd{};
         sd.Width = desc.Width;
@@ -662,8 +669,10 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
         sd.SampleDesc.Count = 1;
         sd.Usage = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        HRESULT hr_st = g_d3d11_dev->CreateTexture2D(&sd, nullptr, &g_staging);
-        if (SUCCEEDED(hr_st) && g_staging) {
+        HRESULT hr0 = g_d3d11_dev->CreateTexture2D(&sd, nullptr, &g_staging[0]);
+        HRESULT hr1 = g_d3d11_dev->CreateTexture2D(&sd, nullptr, &g_staging[1]);
+        if (SUCCEEDED(hr0) && g_staging[0]) {
+            if (FAILED(hr1)) g_staging[1] = nullptr;
             g_staging_w = desc.Width;
             g_staging_h = desc.Height;
             g_staging_fmt = desc.Format;
@@ -676,16 +685,21 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
         }
     }
 
-    if (g_staging) {
+    if (g_staging[0]) {
+        int wr = (g_staging[1] != nullptr) ? (g_staging_idx & 1) : 0;
+        int rd = (g_staging[1] != nullptr) ? (wr ^ 1) : 0;
         if (desc.SampleDesc.Count > 1 && g_resolve) {
             g_d3d11_ctx->ResolveSubresource(g_resolve, 0, bb, 0, desc.Format);
-            g_d3d11_ctx->CopyResource(g_staging, g_resolve);
+            g_d3d11_ctx->CopyResource(g_staging[wr], g_resolve);
         } else {
-            g_d3d11_ctx->CopyResource(g_staging, bb);
+            g_d3d11_ctx->CopyResource(g_staging[wr], bb);
         }
+        g_staging_ready[wr] = true;
+        ID3D11Texture2D* read_tex = g_staging_ready[rd] ? g_staging[rd] : g_staging[wr];
+        g_staging_idx = rd;
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        hr = g_d3d11_ctx->Map(g_staging, 0, D3D11_MAP_READ, 0, &mapped);
+        hr = g_d3d11_ctx->Map(read_tex, 0, D3D11_MAP_READ, 0, &mapped);
         if (SUCCEEDED(hr) && mapped.pData) {
             UINT cw = desc.Width <= VC_IPC_MAX_W ? desc.Width : VC_IPC_MAX_W;
             UINT ch = desc.Height <= VC_IPC_MAX_H ? desc.Height : VC_IPC_MAX_H;
@@ -698,6 +712,9 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
                             desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
                             desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
             bool is_r10 = (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
+            const __m128i vMaskG  = _mm_set1_epi32(0x0000FF00);
+            const __m128i vMaskRB = _mm_set1_epi32(0x00FF00FF);
+            const __m128i vAlpha  = _mm_set1_epi32(static_cast<int>(0xFF000000u));
 
             for (UINT y = 0; y < ch; ++y) {
                 UINT sy = (ch == desc.Height) ? y : (y * desc.Height) / ch;
@@ -705,7 +722,15 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
                 uint32_t* d32 = reinterpret_cast<uint32_t*>(dst + static_cast<size_t>(y) * cw * 4u);
                 if (cw == desc.Width) {
                     if (is_bgra) {
-                        for (UINT x = 0; x < cw; ++x) {
+                        UINT x = 0;
+                        for (; x + 4u <= cw; x += 4u) {
+                            __m128i p  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s32 + x));
+                            __m128i rb = _mm_and_si128(p, vMaskRB);
+                            __m128i sw = _mm_or_si128(_mm_slli_epi32(rb, 16), _mm_srli_epi32(rb, 16));
+                            __m128i out = _mm_or_si128(_mm_or_si128(_mm_and_si128(sw, vMaskRB), _mm_and_si128(p, vMaskG)), vAlpha);
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(d32 + x), out);
+                        }
+                        for (; x < cw; ++x) {
                             uint32_t p = s32[x];
                             d32[x] = ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | 0xFF000000u;
                         }
@@ -718,7 +743,12 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
                             d32[x] = r | (g << 8) | (b << 16) | 0xFF000000u;
                         }
                     } else {
-                        for (UINT x = 0; x < cw; ++x) {
+                        UINT x = 0;
+                        for (; x + 4u <= cw; x += 4u) {
+                            __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s32 + x));
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(d32 + x), _mm_or_si128(p, vAlpha));
+                        }
+                        for (; x < cw; ++x) {
                             d32[x] = s32[x] | 0xFF000000u;
                         }
                     }
@@ -734,7 +764,7 @@ void capture_dx11_frame(IDXGISwapChain* sc) {
                     }
                 }
             }
-            g_d3d11_ctx->Unmap(g_staging, 0);
+            g_d3d11_ctx->Unmap(read_tex, 0);
 
             g_frame->slot_w[slot] = cw;
             g_frame->slot_h[slot] = ch;

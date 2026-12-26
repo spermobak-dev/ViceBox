@@ -310,6 +310,9 @@ public class ModManagerService
             else if (k == "vc_fps_limit" && int.TryParse(v, out iv)) cfg.VcFpsLimit = iv;
             else if (k == "fast_bink_path" && int.TryParse(v, out iv)) cfg.FastBinkPath = iv != 0 ? 1 : 0;
             else if (k == "tv_brightness" && int.TryParse(v, out iv)) cfg.TvBrightness = Math.Clamp(iv, 80, 130);
+            else if (k == "tv_fps_stabilizer" && int.TryParse(v, out iv)) cfg.TvFpsStabilizer = (iv == 0 || iv == 20 || iv == 25 || iv == 30) ? iv : 0;
+            else if (k == "block_native_tv_games" && int.TryParse(v, out iv)) cfg.BlockNativeTvGames = iv != 0 ? 1 : 0;
+            else if (k == "gamepad_direct_mode" && int.TryParse(v, out iv)) cfg.GamepadDirectMode = iv != 0 ? 1 : 0;
             else if (k == "key_toggle_vc" && uint.TryParse(v, out uint uv)) cfg.KeyToggleVc = uv;
             else if (k == "key_menu" && uint.TryParse(v, out uv)) cfg.KeyMenu = uv;
             else if (k == "key_mode_3d" && uint.TryParse(v, out uv)) cfg.KeyMode3d = uv;
@@ -396,6 +399,9 @@ public class ModManagerService
         sb.AppendLine($"vc_fps_limit = {cfg.VcFpsLimit}");
         sb.AppendLine($"fast_bink_path = {cfg.FastBinkPath}");
         sb.AppendLine($"tv_brightness = {cfg.TvBrightness}");
+        sb.AppendLine($"tv_fps_stabilizer = {cfg.TvFpsStabilizer}");
+        sb.AppendLine($"block_native_tv_games = {cfg.BlockNativeTvGames}");
+        sb.AppendLine($"gamepad_direct_mode = {cfg.GamepadDirectMode}");
         sb.AppendLine($"key_toggle_vc = {cfg.KeyToggleVc}");
         sb.AppendLine($"key_menu = {cfg.KeyMenu}");
         sb.AppendLine($"key_mode_3d = {cfg.KeyMode3d}");
@@ -405,8 +411,33 @@ public class ModManagerService
         File.WriteAllText(GetIniPath(vodkaDir), sb.ToString(), new UTF8Encoding(false));
     }
 
+    private static readonly HashSet<string> BrowserExeNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chrome", "msedge", "brave", "opera", "vivaldi", "firefox", "browser", "yandex", "chromium"
+    };
+
+    public static bool IsBrowserExe(string exePath)
+    {
+        var fn = Path.GetFileNameWithoutExtension(exePath);
+        return !string.IsNullOrEmpty(fn) && BrowserExeNames.Contains(fn);
+    }
+
+    public static bool IsProtectedDirectory(string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return false;
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        return (!string.IsNullOrEmpty(pf) && dir.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
+               (!string.IsNullOrEmpty(pf86) && dir.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
+               (!string.IsNullOrEmpty(win) && dir.StartsWith(win, StringComparison.OrdinalIgnoreCase));
+    }
+
     public static ProxyKind DetectProxyKind(string exePath)
     {
+        if (IsBrowserExe(exePath)) return ProxyKind.WindowCapture;
+        var dir = Path.GetDirectoryName(exePath);
+        if (IsProtectedDirectory(dir) && !IsUnityGame(exePath)) return ProxyKind.WindowCapture;
         try
         {
             if (!File.Exists(exePath)) return ProxyKind.DirectX11_x64;
@@ -441,24 +472,53 @@ public class ModManagerService
         var fileName = Path.GetFileNameWithoutExtension(exePath);
         bool isUnity = IsUnityGame(exePath);
         bool isVc = fileName.Equals("gta-vc", StringComparison.OrdinalIgnoreCase);
+        bool isBrowser = IsBrowserExe(exePath);
+        bool isChromium = isBrowser && !fileName.Equals("firefox", StringComparison.OrdinalIgnoreCase);
+
+        string displayName = fileName;
+        if (isVc) displayName = "GTA: Vice City";
+        else if (fileName.Equals("chrome", StringComparison.OrdinalIgnoreCase)) displayName = "Google Chrome";
+        else if (fileName.Equals("msedge", StringComparison.OrdinalIgnoreCase)) displayName = "Microsoft Edge";
+        else if (fileName.Equals("firefox", StringComparison.OrdinalIgnoreCase)) displayName = "Firefox";
+        else if (fileName.Equals("brave", StringComparison.OrdinalIgnoreCase)) displayName = "Brave Browser";
+
+        string sub = isVc
+            ? "DirectX 8  •  Classic 2002"
+            : isBrowser
+                ? "Browser  •  Window Capture"
+                : kind == ProxyKind.WindowCapture
+                    ? "Desktop App  •  Window Capture"
+                    : isUnity
+                        ? "Unity DX11  •  64-bit"
+                        : (kind == ProxyKind.DirectX8_x86 ? "DirectX 8  •  32-bit" : "DirectX 11  •  64-bit");
+
+        string args = "";
+        if (isUnity)
+        {
+            args = "-screen-fullscreen 0 -screen-width 960 -screen-height 540 -popupwindow";
+        }
+        else if (isChromium)
+        {
+            var profileDir = Path.Combine(Path.GetTempPath(), "ViceBox_Browser");
+            args = $"--user-data-dir=\"{profileDir}\" --window-size=960,540 --new-window --no-first-run https://www.youtube.com";
+        }
 
         return new GameItem
         {
-            Name = isVc ? "GTA: Vice City" : fileName,
-            Subtitle = isVc
-                ? "DirectX 8  •  Classic 2002"
-                : (isUnity ? "Unity DX11  •  64-bit" : (kind == ProxyKind.DirectX8_x86 ? "DirectX 8  •  32-bit" : "DirectX 11  •  64-bit")),
+            Name = displayName,
+            Subtitle = sub,
             ExePath = exePath,
-            Arguments = isUnity ? "-screen-fullscreen 0 -screen-width 960 -screen-height 540 -popupwindow" : "",
+            Arguments = args,
             ProxyKind = kind
         };
     }
 
     public bool IsProxyInstalledForGame(GameItem game)
     {
+        var kind = game.ProxyKind == ProxyKind.Auto ? DetectProxyKind(game.ExePath) : game.ProxyKind;
+        if (kind == ProxyKind.WindowCapture) return true; // No proxy DLL needed!
         if (string.IsNullOrWhiteSpace(game.GameDir) || !Directory.Exists(game.GameDir))
             return false;
-        var kind = game.ProxyKind == ProxyKind.Auto ? DetectProxyKind(game.ExePath) : game.ProxyKind;
         if (kind == ProxyKind.DirectX8_x86)
         {
             return File.Exists(Path.Combine(game.GameDir, "d3d8.dll")) &&
@@ -473,6 +533,7 @@ public class ModManagerService
         if (string.IsNullOrWhiteSpace(game.GameDir) || !Directory.Exists(game.GameDir)) return;
 
         var kind = game.ProxyKind == ProxyKind.Auto ? DetectProxyKind(game.ExePath) : game.ProxyKind;
+        if (kind == ProxyKind.WindowCapture) return; // Uses built-in Window Capture, never touches Program Files!
         if (kind == ProxyKind.DirectX8_x86)
         {
             CopyIfExists(Path.Combine(ModBinariesDir, "d3d8.dll"), Path.Combine(game.GameDir, "d3d8.dll"));
@@ -488,6 +549,7 @@ public class ModManagerService
     {
         if (string.IsNullOrWhiteSpace(game.GameDir) || !Directory.Exists(game.GameDir)) return;
         var kind = game.ProxyKind == ProxyKind.Auto ? DetectProxyKind(game.ExePath) : game.ProxyKind;
+        if (kind == ProxyKind.WindowCapture) return;
         if (kind == ProxyKind.DirectX8_x86)
         {
             DeleteIfExists(Path.Combine(game.GameDir, "d3d8.dll"));
@@ -561,7 +623,10 @@ public class ModManagerService
 
         foreach (var g in cfg.Games)
         {
-            if (g.ExeExists) InstallProxyForGame(g);
+            if (g.ExeExists)
+            {
+                try { InstallProxyForGame(g); } catch { }
+            }
         }
     }
 
@@ -582,7 +647,7 @@ public class ModManagerService
                 File.Move(disabledAsi, activeAsi, true);
                 EnsureViseOverlayEnabled(vodkaDir);
                 SaveConfig(vodkaDir, cfg);
-                foreach (var g in cfg.Games) if (g.ExeExists) InstallProxyForGame(g);
+                foreach (var g in cfg.Games) if (g.ExeExists) { try { InstallProxyForGame(g); } catch { } }
             }
             else if (!File.Exists(activeAsi))
             {
