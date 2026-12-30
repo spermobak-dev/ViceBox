@@ -883,10 +883,10 @@ public class UpdateService
         bool keepDisabled)
     {
         var srcAsi = Path.Combine(payloadDir, "vc_console.asi");
+        var pluginsDir = Path.Combine(vodkaDir, "plugins");
+        Directory.CreateDirectory(pluginsDir);
         if (File.Exists(srcAsi))
         {
-            var pluginsDir = Path.Combine(vodkaDir, "plugins");
-            Directory.CreateDirectory(pluginsDir);
             if (keepDisabled)
             {
                 var disDir = Path.Combine(pluginsDir, ".disabled");
@@ -899,6 +899,26 @@ public class UpdateService
             }
         }
 
+        var srcPhoneWeb = Path.Combine(payloadDir, "VicePhoneWeb.exe");
+        if (File.Exists(srcPhoneWeb))
+        {
+            File.Copy(srcPhoneWeb, Path.Combine(pluginsDir, "VicePhoneWeb.exe"), overwrite: true);
+        }
+        var srcPhoneAsi = Path.Combine(payloadDir, "vice_phone.asi");
+        if (File.Exists(srcPhoneAsi))
+        {
+            if (keepDisabled || !cfg.Phone.Enabled)
+            {
+                var disDir = Path.Combine(pluginsDir, ".disabled");
+                Directory.CreateDirectory(disDir);
+                File.Copy(srcPhoneAsi, Path.Combine(disDir, "vice_phone.asi"), overwrite: true);
+            }
+            else
+            {
+                File.Copy(srcPhoneAsi, Path.Combine(pluginsDir, "vice_phone.asi"), overwrite: true);
+            }
+        }
+
         var srcD3d8 = Path.Combine(payloadDir, "d3d8.dll");
         var srcDinput8 = Path.Combine(payloadDir, "dinput8.dll");
         var srcDxgi = Path.Combine(payloadDir, "dxgi.dll");
@@ -907,8 +927,8 @@ public class UpdateService
         {
             if (!g.ExeExists || string.IsNullOrWhiteSpace(g.GameDir) || !Directory.Exists(g.GameDir))
                 continue;
-            var kind = g.ProxyKind == ProxyKind.Auto ? ModManagerService.DetectProxyKind(g.ExePath) : g.ProxyKind;
-            if (kind == ProxyKind.WindowCapture) continue;
+            if (!g.RequiresProxy) continue;
+            var kind = g.Capture;
             try
             {
                 if (kind == ProxyKind.DirectX8_x86)

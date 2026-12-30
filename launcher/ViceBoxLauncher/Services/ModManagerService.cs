@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
 using ViceBoxLauncher.Models;
@@ -280,6 +281,17 @@ public class ModManagerService
     }
 
     public string GetIniPath(string vodkaDir) => Path.Combine(vodkaDir, "plugins", "vc_console.ini");
+    public string GetPhoneIniPath(string vodkaDir) => Path.Combine(vodkaDir, "plugins", "vice_phone.ini");
+
+    private string? ResolvePhoneBinary(string fileName)
+    {
+        if (string.IsNullOrEmpty(ModBinariesDir)) return null;
+        var direct = Path.Combine(ModBinariesDir, fileName);
+        if (File.Exists(direct)) return direct;
+        var sub = Path.Combine(ModBinariesDir, "phone", fileName);
+        if (File.Exists(sub)) return sub;
+        return null;
+    }
 
     public ModConfig LoadConfig(string? vodkaDir, string fallbackLang)
     {
@@ -316,6 +328,14 @@ public class ModManagerService
                 else if (field == "sub") parsed[gi].Subtitle = v;
                 else if (field == "exe") parsed[gi].ExePath = v;
                 else if (field == "args") parsed[gi].Arguments = v;
+                else if (field == "capture") parsed[gi].ProxyKind = v switch
+                {
+                    "dx8" => ProxyKind.DirectX8_x86,
+                    "dx11" => ProxyKind.DirectX11_x64,
+                    "window" => ProxyKind.WindowCapture,
+                    "game" => ProxyKind.GameCapture,
+                    _ => ProxyKind.Auto
+                };
             }
             else if (k == "tv_x" && TryFloat(v, out float f)) cfg.TvX = f;
             else if (k == "tv_y" && TryFloat(v, out f)) cfg.TvY = f;
@@ -363,7 +383,7 @@ public class ModManagerService
             {
                 if (string.IsNullOrWhiteSpace(parsed[i].Name))
                     parsed[i].Name = Path.GetFileNameWithoutExtension(parsed[i].ExePath);
-                parsed[i].ProxyKind = DetectProxyKind(parsed[i].ExePath);
+                parsed[i].ProxyKind = parsed[i].Capture;
                 cfg.Games.Add(parsed[i]);
             }
         }
@@ -376,7 +396,81 @@ public class ModManagerService
         if (cfg.ActiveGameIdx < 0 || cfg.ActiveGameIdx >= cfg.Games.Count)
             cfg.ActiveGameIdx = 0;
 
+        LoadPhoneConfig(vodkaDir, cfg);
         return cfg;
+    }
+
+    private void LoadPhoneConfig(string vodkaDir, ModConfig cfg)
+    {
+        var activePhone = Path.Combine(vodkaDir, "plugins", "vice_phone.asi");
+        var disabledPhone = Path.Combine(vodkaDir, "plugins", ".disabled", "vice_phone.asi");
+        if (File.Exists(activePhone)) cfg.Phone.Enabled = true;
+        else if (File.Exists(disabledPhone)) cfg.Phone.Enabled = false;
+
+        var phoneIni = GetPhoneIniPath(vodkaDir);
+        if (!File.Exists(phoneIni)) return;
+
+        foreach (var rawLine in File.ReadAllLines(phoneIni, Encoding.UTF8))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith(';') || line.StartsWith('['))
+                continue;
+            int eq = line.IndexOf('=');
+            if (eq < 0) continue;
+            var k = line[..eq].Trim();
+            var v = line[(eq + 1)..].Trim();
+
+            if (k == "tiktok_url" && !string.IsNullOrEmpty(v)) cfg.Phone.TikTokUrl = v;
+            else if (k == "shorts_url" && !string.IsNullOrEmpty(v)) cfg.Phone.ShortsUrl = v;
+            else if (k == "youtube_url" && !string.IsNullOrEmpty(v)) cfg.Phone.YoutubeUrl = v;
+            else if (k == "youtube_start_shorts" && int.TryParse(v, out int yss)) cfg.Phone.YoutubeStartShorts = yss != 0 ? 1 : 0;
+            else if (k == "proxy_server") cfg.Phone.ProxyServer = v;
+            else if (k == "use_gpu" && int.TryParse(v, out int ug)) cfg.Phone.UseGpu = ug != 0 ? 1 : 0;
+            else if (k == "toggle_key" && TryHexOrDec(v, out int tk)) cfg.Phone.ToggleKey = tk;
+            else if (k == "login_key" && TryHexOrDec(v, out int lk)) cfg.Phone.LoginKey = lk;
+            else if (k == "mouse_key" && TryHexOrDec(v, out int mk)) cfg.Phone.MouseKey = mk;
+            else if (k == "mouse_sens" && TryFloat(v, out float ms)) cfg.Phone.MouseSens = Math.Clamp(ms, 0.15f, 3.0f);
+            else if (k == "zoom_scale" && TryFloat(v, out float zs)) cfg.Phone.ZoomScale = Math.Clamp(zs, 1.0f, 2.5f);
+            else if (k == "show_hints" && int.TryParse(v, out int sh)) cfg.Phone.ShowHints = sh != 0 ? 1 : 0;
+            else if (k == "show_perf" && int.TryParse(v, out int sp)) cfg.Phone.ShowPerf = sp != 0 ? 1 : 0;
+            else if (k == "rect_off_x" && TryFloat(v, out float rx)) cfg.Phone.RectOffX = rx;
+            else if (k == "rect_off_y" && TryFloat(v, out float ry)) cfg.Phone.RectOffY = ry;
+            else if (k == "rect_off_w" && TryFloat(v, out float rw)) cfg.Phone.RectOffW = rw;
+            else if (k == "rect_off_h" && TryFloat(v, out float rh)) cfg.Phone.RectOffH = rh;
+        }
+    }
+
+    public void SavePhoneConfig(string vodkaDir, ModConfig cfg)
+    {
+        var pluginsDir = Path.Combine(vodkaDir, "plugins");
+        Directory.CreateDirectory(pluginsDir);
+
+        var ic = CultureInfo.InvariantCulture;
+        var p = cfg.Phone;
+        var lang = cfg.Language.Equals("en", StringComparison.OrdinalIgnoreCase) ? "en" : "ru";
+        var sb = new StringBuilder();
+        sb.AppendLine("# VicePhone — TikTok & YouTube on Jason's Phone (Slim WebView2)");
+        sb.AppendLine("[vice_phone]");
+        sb.AppendLine($"language = {lang}");
+        sb.AppendLine($"tiktok_url = {p.TikTokUrl}");
+        sb.AppendLine($"shorts_url = {p.ShortsUrl}");
+        sb.AppendLine($"youtube_url = {p.YoutubeUrl}");
+        sb.AppendLine($"youtube_start_shorts = {p.YoutubeStartShorts}");
+        sb.AppendLine($"proxy_server = {p.ProxyServer?.Trim() ?? ""}");
+        sb.AppendLine($"use_gpu = {p.UseGpu}");
+        sb.AppendLine($"toggle_key = 0x{p.ToggleKey:X2}");
+        sb.AppendLine($"login_key = 0x{p.LoginKey:X2}");
+        sb.AppendLine($"mouse_key = 0x{p.MouseKey:X2}");
+        sb.AppendLine($"mouse_sens = {p.MouseSens.ToString("F2", ic)}");
+        sb.AppendLine($"zoom_scale = {p.ZoomScale.ToString("F2", ic)}");
+        sb.AppendLine($"show_hints = {p.ShowHints}");
+        sb.AppendLine($"show_perf = {p.ShowPerf}");
+        sb.AppendLine($"rect_off_x = {p.RectOffX.ToString("F3", ic)}");
+        sb.AppendLine($"rect_off_y = {p.RectOffY.ToString("F3", ic)}");
+        sb.AppendLine($"rect_off_w = {p.RectOffW.ToString("F3", ic)}");
+        sb.AppendLine($"rect_off_h = {p.RectOffH.ToString("F3", ic)}");
+
+        File.WriteAllText(GetPhoneIniPath(vodkaDir), sb.ToString(), new UTF8Encoding(false));
     }
 
     public void SaveConfig(string vodkaDir, ModConfig cfg)
@@ -405,6 +499,14 @@ public class ModManagerService
             sb.AppendLine($"game{i}_sub = {g.Subtitle}");
             sb.AppendLine($"game{i}_exe = {g.ExePath}");
             sb.AppendLine($"game{i}_args = {g.Arguments}");
+            var mode = g.Capture switch
+            {
+                ProxyKind.DirectX8_x86 => "dx8",
+                ProxyKind.DirectX11_x64 => "dx11",
+                ProxyKind.WindowCapture => "window",
+                _ => "game"
+            };
+            sb.AppendLine($"game{i}_capture = {mode}");
         }
         sb.AppendLine($"tv_x = {cfg.TvX.ToString("F4", ic)}");
         sb.AppendLine($"tv_y = {cfg.TvY.ToString("F4", ic)}");
@@ -445,6 +547,7 @@ public class ModManagerService
         sb.AppendLine($"key_fullscreen = {cfg.KeyFullscreen}");
 
         File.WriteAllText(GetIniPath(vodkaDir), sb.ToString(), new UTF8Encoding(false));
+        SavePhoneConfig(vodkaDir, cfg);
     }
 
     private static readonly HashSet<string> BrowserExeNames = new(StringComparer.OrdinalIgnoreCase)
@@ -469,29 +572,45 @@ public class ModManagerService
                (!string.IsNullOrEmpty(win) && dir.StartsWith(win, StringComparison.OrdinalIgnoreCase));
     }
 
-    public static ProxyKind DetectProxyKind(string exePath)
+    public static ProxyKind DetectProxyKind(string exePath, string arguments = "")
     {
         if (IsBrowserExe(exePath)) return ProxyKind.WindowCapture;
         var dir = Path.GetDirectoryName(exePath);
-        if (IsProtectedDirectory(dir) && !IsUnityGame(exePath)) return ProxyKind.WindowCapture;
+        if (IsProtectedDirectory(dir)) return ProxyKind.GameCapture;
+        if (arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries).Any(a =>
+            a.ToLowerInvariant() is "-vulkan" or "-force-vulkan" or "-opengl" or "-force-glcore"
+                or "-dx12" or "-d3d12" or "-force-d3d12" or "-dx9" or "-dx10"))
+            return ProxyKind.GameCapture;
         try
         {
-            if (!File.Exists(exePath)) return ProxyKind.DirectX11_x64;
+            // Only choose a proxy for a matching API and CPU. Dynamic and mixed renderers use WGC.
             using var fs = File.OpenRead(exePath);
-            using var br = new BinaryReader(fs);
-            if (fs.Length < 64 || br.ReadUInt16() != 0x5A4D) return ProxyKind.DirectX11_x64; // MZ
-            fs.Seek(0x3C, SeekOrigin.Begin);
-            int peOffset = br.ReadInt32();
-            if (peOffset < 0 || peOffset + 6 > fs.Length) return ProxyKind.DirectX11_x64;
-            fs.Seek(peOffset, SeekOrigin.Begin);
-            if (br.ReadUInt32() != 0x00004550) return ProxyKind.DirectX11_x64; // PE\0\0
-            ushort machine = br.ReadUInt16();
-            if (machine == 0x014C) return ProxyKind.DirectX8_x86; // x86 32-bit
-            return ProxyKind.DirectX11_x64; // x64 64-bit
+            using var pe = new PEReader(fs);
+            var cpu = pe.PEHeaders.CoffHeader.Machine;
+            if (cpu == Machine.I386 && Path.GetFileName(exePath).Equals("gta-vc.exe", StringComparison.OrdinalIgnoreCase))
+                return ProxyKind.DirectX8_x86;
+            var imports = pe.PEHeaders.PEHeader?.ImportTableDirectory ?? default;
+            if (imports.RelativeVirtualAddress == 0) return ProxyKind.GameCapture;
+            var table = pe.GetSectionData(imports.RelativeVirtualAddress).GetReader();
+            var mode = ProxyKind.GameCapture;
+            for (int i = 0; i < Math.Min(4096, imports.Size / 20) && table.RemainingBytes >= 20; i++)
+            {
+                table.Offset += 12;
+                var nameRva = table.ReadInt32();
+                table.Offset += 4;
+                if (nameRva == 0) break;
+                var name = pe.GetSectionData(nameRva).GetReader();
+                var dll = name.ReadUTF8(Math.Min(name.Length, 64)).Split('\0')[0].ToLowerInvariant();
+                if (dll is "vulkan-1.dll" or "opengl32.dll" or "d3d9.dll" or "d3d10.dll" or "d3d10_1.dll" or "d3d12.dll")
+                    return ProxyKind.GameCapture;
+                if (dll == "d3d8.dll" && cpu == Machine.I386) mode = ProxyKind.DirectX8_x86;
+                if (dll == "d3d11.dll" && cpu == Machine.Amd64) mode = ProxyKind.DirectX11_x64;
+            }
+            return mode;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or ArgumentException or UnauthorizedAccessException)
         {
-            return ProxyKind.DirectX11_x64;
+            return ProxyKind.GameCapture;
         }
     }
 
@@ -518,15 +637,13 @@ public class ModManagerService
         else if (fileName.Equals("firefox", StringComparison.OrdinalIgnoreCase)) displayName = "Firefox";
         else if (fileName.Equals("brave", StringComparison.OrdinalIgnoreCase)) displayName = "Brave Browser";
 
-        string sub = isVc
-            ? "DirectX 8  •  Classic 2002"
-            : isBrowser
-                ? "Browser  •  Window Capture"
-                : kind == ProxyKind.WindowCapture
-                    ? "Desktop App  •  Window Capture"
-                    : isUnity
-                        ? "Unity DX11  •  64-bit"
-                        : (kind == ProxyKind.DirectX8_x86 ? "DirectX 8  •  32-bit" : "DirectX 11  •  64-bit");
+        string sub = kind switch
+        {
+            ProxyKind.DirectX8_x86 => isVc ? "DirectX 8  •  Classic 2002" : "DirectX 8  •  32-bit",
+            ProxyKind.DirectX11_x64 => isUnity ? "Unity DX11  •  64-bit" : "DirectX 11  •  64-bit",
+            ProxyKind.WindowCapture => isBrowser ? "Browser  •  Window Capture" : "Desktop App  •  Window Capture",
+            _ => "Game Capture  •  Windows"
+        };
 
         string args = "";
         if (isUnity)
@@ -551,8 +668,8 @@ public class ModManagerService
 
     public bool IsProxyInstalledForGame(GameItem game)
     {
-        var kind = game.ProxyKind == ProxyKind.Auto ? DetectProxyKind(game.ExePath) : game.ProxyKind;
-        if (kind == ProxyKind.WindowCapture) return true; // No proxy DLL needed!
+        if (!game.RequiresProxy) return true;
+        var kind = game.Capture;
         if (string.IsNullOrWhiteSpace(game.GameDir) || !Directory.Exists(game.GameDir))
             return false;
         if (kind == ProxyKind.DirectX8_x86)
@@ -568,8 +685,8 @@ public class ModManagerService
         if (string.IsNullOrEmpty(ModBinariesDir)) return;
         if (string.IsNullOrWhiteSpace(game.GameDir) || !Directory.Exists(game.GameDir)) return;
 
-        var kind = game.ProxyKind == ProxyKind.Auto ? DetectProxyKind(game.ExePath) : game.ProxyKind;
-        if (kind == ProxyKind.WindowCapture) return; // Uses built-in Window Capture, never touches Program Files!
+        if (!game.RequiresProxy) return;
+        var kind = game.Capture;
         if (kind == ProxyKind.DirectX8_x86)
         {
             CopyIfExists(Path.Combine(ModBinariesDir, "d3d8.dll"), Path.Combine(game.GameDir, "d3d8.dll"));
@@ -584,8 +701,8 @@ public class ModManagerService
     public void RemoveProxyForGame(GameItem game)
     {
         if (string.IsNullOrWhiteSpace(game.GameDir) || !Directory.Exists(game.GameDir)) return;
-        var kind = game.ProxyKind == ProxyKind.Auto ? DetectProxyKind(game.ExePath) : game.ProxyKind;
-        if (kind == ProxyKind.WindowCapture) return;
+        if (!game.RequiresProxy) return;
+        var kind = game.Capture;
         if (kind == ProxyKind.DirectX8_x86)
         {
             DeleteIfExists(Path.Combine(game.GameDir, "d3d8.dll"));
@@ -646,7 +763,8 @@ public class ModManagerService
         SaveConfig(vodkaDir, cfg);
 
         var srcAsi = Path.Combine(ModBinariesDir, "vc_console.asi");
-        if (keepDisabledIfCurrentlyDisabled && wasDisabled)
+        bool installDisabled = keepDisabledIfCurrentlyDisabled && wasDisabled;
+        if (installDisabled)
         {
             Directory.CreateDirectory(disabledDir);
             File.Copy(srcAsi, disabledAsi, true);
@@ -655,6 +773,30 @@ public class ModManagerService
         {
             File.Copy(srcAsi, activeAsi, true);
             DeleteIfExists(disabledAsi);
+        }
+
+        // Install / update VicePhone (TikTok & YouTube on Jason's Phone)
+        var srcPhoneAsi = ResolvePhoneBinary("vice_phone.asi");
+        var srcPhoneWeb = ResolvePhoneBinary("VicePhoneWeb.exe");
+        var activePhoneAsi = Path.Combine(pluginsDir, "vice_phone.asi");
+        var disabledPhoneAsi = Path.Combine(disabledDir, "vice_phone.asi");
+        if (!string.IsNullOrEmpty(srcPhoneWeb))
+        {
+            File.Copy(srcPhoneWeb, Path.Combine(pluginsDir, "VicePhoneWeb.exe"), true);
+        }
+        if (!string.IsNullOrEmpty(srcPhoneAsi))
+        {
+            if (installDisabled || !cfg.Phone.Enabled)
+            {
+                Directory.CreateDirectory(disabledDir);
+                File.Copy(srcPhoneAsi, disabledPhoneAsi, true);
+                DeleteIfExists(activePhoneAsi);
+            }
+            else
+            {
+                File.Copy(srcPhoneAsi, activePhoneAsi, true);
+                DeleteIfExists(disabledPhoneAsi);
+            }
         }
 
         foreach (var g in cfg.Games)
@@ -675,12 +817,16 @@ public class ModManagerService
 
         var activeAsi = Path.Combine(pluginsDir, "vc_console.asi");
         var disabledAsi = Path.Combine(disabledDir, "vc_console.asi");
+        var activePhoneAsi = Path.Combine(pluginsDir, "vice_phone.asi");
+        var disabledPhoneAsi = Path.Combine(disabledDir, "vice_phone.asi");
 
         if (enabled)
         {
             if (File.Exists(disabledAsi))
             {
                 File.Move(disabledAsi, activeAsi, true);
+                if (cfg.Phone.Enabled && File.Exists(disabledPhoneAsi))
+                    File.Move(disabledPhoneAsi, activePhoneAsi, true);
                 EnsureViseOverlayEnabled(vodkaDir);
                 SaveConfig(vodkaDir, cfg);
                 foreach (var g in cfg.Games) if (g.ExeExists) { try { InstallProxyForGame(g); } catch { } }
@@ -696,6 +842,10 @@ public class ModManagerService
             {
                 File.Move(activeAsi, disabledAsi, true);
             }
+            if (File.Exists(activePhoneAsi))
+            {
+                File.Move(activePhoneAsi, disabledPhoneAsi, true);
+            }
         }
     }
 
@@ -705,6 +855,10 @@ public class ModManagerService
         DeleteIfExists(Path.Combine(pluginsDir, "vc_console.asi"));
         DeleteIfExists(Path.Combine(pluginsDir, ".disabled", "vc_console.asi"));
         DeleteIfExists(Path.Combine(pluginsDir, "vc_console.ini"));
+        DeleteIfExists(Path.Combine(pluginsDir, "vice_phone.asi"));
+        DeleteIfExists(Path.Combine(pluginsDir, ".disabled", "vice_phone.asi"));
+        DeleteIfExists(Path.Combine(pluginsDir, "VicePhoneWeb.exe"));
+        DeleteIfExists(Path.Combine(pluginsDir, "vice_phone.ini"));
 
         foreach (var g in cfg.Games)
         {
@@ -740,6 +894,13 @@ public class ModManagerService
 
     private static bool TryFloat(string s, out float value) =>
         float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+
+    private static bool TryHexOrDec(string s, out int value)
+    {
+        if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return int.TryParse(s[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+        return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+    }
 
     private static void CopyIfExists(string src, string dst)
     {

@@ -2,11 +2,13 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <emmintrin.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -149,6 +151,7 @@ struct GameEntry {
     std::string subtitle;
     std::wstring exe;
     std::wstring args;
+    std::string capture; // empty = legacy INI, otherwise dx8, dx11, window or game
     float r1 = 0.88f, g1 = 0.14f, b1 = 0.55f;
     float r2 = 0.06f, g2 = 0.68f, b2 = 0.85f;
 };
@@ -225,9 +228,12 @@ CRITICAL_SECTION g_proc_lock;
 bool g_proc_lock_init = false;
 HANDLE g_vc_job = nullptr;
 HANDLE g_vc_proc = nullptr;
-DWORD g_vc_pid = 0;
+std::atomic<DWORD> g_vc_pid{0};
+enum class CaptureRoute { Proxy, Desktop, Game };
+std::atomic<CaptureRoute> g_capture_route{CaptureRoute::Proxy};
 std::atomic<bool> g_vc_spawning{false};
 std::atomic<bool> g_wincap_stop{false};
+std::atomic<uintptr_t> g_wincap_generation{0};
 std::atomic<bool> g_wincap_active{false};
 std::atomic<HWND> g_wincap_hwnd{nullptr};
 
@@ -711,6 +717,8 @@ void save_config() {
         fprintf(f, "game%zu_sub = %s\n", i, g_cfg.games[i].subtitle.c_str());
         fprintf(f, "game%zu_exe = %s\n", i, wide_to_utf8(g_cfg.games[i].exe).c_str());
         fprintf(f, "game%zu_args = %s\n", i, wide_to_utf8(g_cfg.games[i].args).c_str());
+        if (!g_cfg.games[i].capture.empty())
+            fprintf(f, "game%zu_capture = %s\n", i, g_cfg.games[i].capture.c_str());
     }
     fprintf(f, "tv_x = %.4f\n", g_cfg.tv_x);
     fprintf(f, "tv_y = %.4f\n", g_cfg.tv_y);
@@ -783,6 +791,8 @@ void load_config() {
             else if (field == "sub") parsed[gi].subtitle = v;
             else if (field == "exe") parsed[gi].exe = utf8_to_wide(v);
             else if (field == "args") parsed[gi].args = utf8_to_wide(v);
+            else if (field == "capture" && (v == "dx8" || v == "dx11" || v == "window" || v == "game"))
+                parsed[gi].capture = v;
         }
         else if (k == "tv_x") g_cfg.tv_x = std::strtof(v.c_str(), nullptr);
         else if (k == "tv_y") g_cfg.tv_y = std::strtof(v.c_str(), nullptr);
@@ -3123,7 +3133,7 @@ uint8_t vk_to_dik(int vk) {
     }
 }
 
-std::vector<wchar_t> build_child_env_with_embedded() {
+std::vector<wchar_t> build_child_env_with_embedded(bool embedded) {
     std::vector<wchar_t> out;
     wchar_t* env = GetEnvironmentStringsW();
     if (env) {
@@ -3138,7 +3148,7 @@ std::vector<wchar_t> build_child_env_with_embedded() {
         FreeEnvironmentStringsW(env);
     }
     const wchar_t add[] = L"MOD4VC_EMBEDDED=1";
-    out.insert(out.end(), add, add + wcslen(add) + 1);
+    if (embedded) out.insert(out.end(), add, add + wcslen(add) + 1);
     out.push_back(L'\0');
     return out;
 }
@@ -3193,10 +3203,11 @@ void restore_camera_and_ped() {
     g_using_native_console_cam = false;
 }
 
-bool game_has_proxy_dll(const std::wstring& exe_path) {
-    std::wstring dir = parent_dir(exe_path);
-    return (GetFileAttributesW((dir + L"\\d3d8.dll").c_str()) != INVALID_FILE_ATTRIBUTES) ||
-           (GetFileAttributesW((dir + L"\\dxgi.dll").c_str()) != INVALID_FILE_ATTRIBUTES);
+bool use_game_proxy(const GameEntry& game) {
+    if (game.capture == "game" || game.capture == "window") return false;
+    const auto dir = parent_dir(game.exe);
+    return (game.capture != "dx11" && GetFileAttributesW((dir + L"\\d3d8.dll").c_str()) != INVALID_FILE_ATTRIBUTES) ||
+           (game.capture != "dx8" && GetFileAttributesW((dir + L"\\dxgi.dll").c_str()) != INVALID_FILE_ATTRIBUTES);
 }
 
 bool is_chromium_exe(const std::wstring& exe_path) {
@@ -3209,9 +3220,12 @@ bool is_chromium_exe(const std::wstring& exe_path) {
            _wcsicmp(fn.c_str(), L"vivaldi.exe") == 0;
 }
 
-DWORD WINAPI spawn_vc_thread(LPVOID) {
-    auto env = build_child_env_with_embedded();
+DWORD WINAPI win_capture_thread(LPVOID param);
+
+DWORD WINAPI spawn_vc_thread(LPVOID param) {
     const GameEntry game = get_active_game();
+    const bool embedded = g_capture_route.load() == CaptureRoute::Proxy;
+    auto env = build_child_env_with_embedded(embedded);
     std::wstring workdir = parent_dir(game.exe);
     std::wstring args = game.args;
     // Automatically isolate Chromium browsers with software compositing so PrintWindow ALWAYS captures smoothly!
@@ -3267,11 +3281,11 @@ DWORD WINAPI spawn_vc_thread(LPVOID) {
     if (g_proc_lock_init) EnterCriticalSection(&g_proc_lock);
     g_vc_proc = pi.hProcess;
     g_vc_pid = pi.dwProcessId;
-    if (g_frame) g_frame->vc_pid = static_cast<int32_t>(g_vc_pid);
+    if (g_frame) g_frame->vc_pid = static_cast<int32_t>(pi.dwProcessId);
     if (g_proc_lock_init) LeaveCriticalSection(&g_proc_lock);
 
     g_vc_spawning.store(false);
-    return 0;
+    return embedded ? 0 : win_capture_thread(param);
 }
 
 DWORD WINAPI close_proc_async_thread(LPVOID lp) {
@@ -3346,6 +3360,51 @@ static void bgra_to_rgba_sse2_copy(uint8_t* dst_rgba, const uint8_t* src_bgra,
         for (; x < width; ++x) {
             uint32_t p = s[x];
             d[x] = ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | 0xFF000000u;
+        }
+    }
+}
+
+// WGC may include the title bar and frame. Match its actual bounds to the game's
+// client coordinates so the displayed pixels and forwarded mouse events agree.
+static RECT game_content(HWND hwnd, LONG width, LONG height) {
+    RECT full{0, 0, width, height}, outer{}, client{};
+    if (!hwnd || !GetClientRect(hwnd, &client) || client.right < 16 || client.bottom < 16)
+        return full;
+    if (client.right == width && client.bottom == height) return full;
+    auto matches = [&]() { return outer.right - outer.left == width && outer.bottom - outer.top == height; };
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &outer, sizeof(outer))) || !matches()) {
+        if (!GetWindowRect(hwnd, &outer) || !matches()) return full;
+    }
+    POINT origin{};
+    if (!ClientToScreen(hwnd, &origin)) return full;
+    OffsetRect(&client, origin.x - outer.left, origin.y - outer.top);
+    if (client.left < 0 || client.top < 0 || client.right > width || client.bottom > height) return full;
+    return client;
+}
+
+static void copy_capture(uint8_t* dst, const D3D11_MAPPED_SUBRESOURCE& mapped, RECT area,
+                         uint32_t& width, uint32_t& height) {
+    const uint32_t sw = area.right - area.left, sh = area.bottom - area.top;
+    const auto* src = static_cast<const uint8_t*>(mapped.pData) + size_t(area.top) * mapped.RowPitch + area.left * 4;
+    if (sw <= VC_IPC_MAX_W && sh <= VC_IPC_MAX_H) {
+        width = sw;
+        height = sh;
+        bgra_to_rgba_sse2_copy(dst, src, sw, sh, mapped.RowPitch);
+        return;
+    }
+    // Keep the entire scene, including the HUD, on displays larger than the IPC slots.
+    const double scale = std::min(double(VC_IPC_MAX_W) / sw, double(VC_IPC_MAX_H) / sh);
+    width = std::max(1u, uint32_t(sw * scale));
+    height = std::max(1u, uint32_t(sh * scale));
+    uint32_t columns[VC_IPC_MAX_W];
+    for (uint32_t x = 0; x < width; ++x) columns[x] = (2 * x + 1) * sw / (2 * width);
+    auto* out = reinterpret_cast<uint32_t*>(dst);
+    for (uint32_t y = 0; y < height; ++y) {
+        const auto sy = (2 * y + 1) * sh / (2 * height);
+        const auto* row = reinterpret_cast<const uint32_t*>(src + size_t(sy) * mapped.RowPitch);
+        for (uint32_t x = 0; x < width; ++x) {
+            uint32_t p = row[columns[x]];
+            *out++ = 0xff000000u | ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff);
         }
     }
 }
@@ -3616,7 +3675,7 @@ public:
 
     // Polls WGC for newest frame, copies into 3-slot staging ring, and reads newest ready slot
     // via D3D11_MAP_FLAG_DO_NOT_WAIT directly into shared memory. Returns true if a new frame was published.
-    bool poll_to_shm(VcFrameShm* shm) {
+    bool poll_to_shm(VcFrameShm* shm, HWND game_window = nullptr) {
         if (!active_ || !pool_ || !ctx_ || !device_ || !shm) return false;
 
         // Drain queued WGC frames and retain only the freshest frame for minimal latency.
@@ -3666,8 +3725,8 @@ public:
 
             if (content_sz.Width >= 16 && content_sz.Height >= 16 &&
                 (content_sz.Width != pool_size_.Width || content_sz.Height != pool_size_.Height)) {
-                pool_->Recreate(winrt_device_, kPixelFormatBgra8, kStagingSlots, content_sz);
-                pool_size_ = content_sz;
+                if (SUCCEEDED(pool_->Recreate(winrt_device_, kPixelFormatBgra8, kStagingSlots, content_sz)))
+                    pool_size_ = content_sz;
             }
         }
 
@@ -3686,13 +3745,9 @@ public:
 
             uint32_t w = pending_w_[idx];
             uint32_t h = pending_h_[idx];
-            if (w > VC_IPC_MAX_W) w = VC_IPC_MAX_W;
-            if (h > VC_IPC_MAX_H) h = VC_IPC_MAX_H;
             if (w >= 16 && h >= 16) {
                 int32_t next_slot = (shm->active_slot ^ 1) & 1;
-                bgra_to_rgba_sse2_copy(shm->pixels[next_slot],
-                                       static_cast<const uint8_t*>(mapped.pData),
-                                       w, h, mapped.RowPitch);
+                copy_capture(shm->pixels[next_slot], mapped, game_content(game_window, w, h), w, h);
                 shm->slot_w[next_slot] = w;
                 shm->slot_h[next_slot] = h;
                 shm->active_slot = next_slot;
@@ -3813,44 +3868,29 @@ private:
 
 } // namespace wgc
 
-DWORD WINAPI win_capture_thread(LPVOID) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+static bool capture_running(uintptr_t generation) {
+    return g_console_active.load() && !g_wincap_stop.load() && generation == g_wincap_generation.load();
+}
 
-    // Wait up to 1.2s to let DX8/DX11 proxy DLLs take over natively; if they do, exit with zero overhead!
-    for (int i = 0; i < 12; ++i) {
-        if (g_wincap_stop.load(std::memory_order_relaxed) || !g_console_active.load(std::memory_order_relaxed)) return 0;
-        if (g_frame && g_frame->vc_ready) return 0;
-        Sleep(100);
-    }
-
-    // Discover visible top-level window of the launched app (supports multi-process Chromium via g_vc_job!)
-    HWND target = nullptr;
-    for (int tries = 0; tries < 100 && !target; ++tries) {
-        if (g_wincap_stop.load(std::memory_order_relaxed) || !g_console_active.load(std::memory_order_relaxed)) return 0;
-        if (g_frame && g_frame->vc_ready) return 0;
-        FindChildAppCtx ctx{ g_vc_pid, g_vc_job, nullptr, 0 };
-        EnumWindows(enum_child_app_wnd_cb, reinterpret_cast<LPARAM>(&ctx));
-        if (ctx.best) {
-            target = ctx.best;
-            break;
-        }
-        Sleep(100);
-    }
-    if (!target || !IsWindow(target)) return 0;
-
+static void capture_window(HWND target, bool game, uintptr_t generation) {
     constexpr uint32_t kCapW = 960u;
     constexpr uint32_t kCapH = 540u;
     SetWindowPos(target, HWND_BOTTOM, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH),
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW | (game ? SWP_NOSIZE | SWP_NOMOVE | SWP_ASYNCWINDOWPOS : 0));
+    if (!capture_running(generation)) return;
     g_wincap_hwnd.store(target, std::memory_order_relaxed);
     g_wincap_active.store(true, std::memory_order_relaxed);
 
     // Prefer GPU-accelerated Windows.Graphics.Capture (D3D11 3-slot DO_NOT_WAIT staging + SSE2).
-    // Automatically fall back to SSE2-accelerated PrintWindow if WGC cannot attach on this system/window.
+    // PrintWindow works for desktop apps. Retry WGC for games while their swapchain starts.
     wgc::WindowCapturer wgc_cap;
     const bool use_wgc = wgc_cap.init(target);
     if (use_wgc) {
-        log_info("vc_console: Window Capture (WGC D3D11 3-slot async + SSE2) ACTIVE for browser/desktop app!");
+        log_info(game ? "vc_console: Game capture active (WGC, client area)" : "vc_console: Window capture active (WGC)");
+    } else if (game) {
+        log_warn("vc_console: Game capture unavailable, retrying WGC");
+        Sleep(1500);
+        return;
     } else {
         log_info("vc_console: Window Capture (PrintWindow + SSE2 fallback) ACTIVE for browser/desktop app!");
     }
@@ -3881,24 +3921,24 @@ DWORD WINAPI win_capture_thread(LPVOID) {
     bool logged_wincap_first = false;
     bool logged_wincap_err = false;
 
-    while (!g_wincap_stop.load(std::memory_order_relaxed) &&
-           g_console_active.load(std::memory_order_relaxed) &&
-           IsWindow(target)) {
+    const auto started = GetTickCount64();
+    while (capture_running(generation) && IsWindow(target) && (!game || IsWindowVisible(target))) {
         // If a native DX8/DX11 proxy took over, stop Window Capture immediately so we never overwrite real frames!
         if (g_frame && g_frame->capture_method != 0 &&
             g_frame->capture_method != 4u && g_frame->capture_method != 5u) break;
 
         if (g_frame) {
-            if (IsIconic(target)) ShowWindow(target, SW_SHOWNOACTIVATE);
-            RECT wr{};
-            GetWindowRect(target, &wr);
-            if ((wr.right - wr.left) != static_cast<int>(kCapW) || (wr.bottom - wr.top) != static_cast<int>(kCapH)) {
-                SetWindowPos(target, HWND_BOTTOM, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH),
-                             SWP_NOACTIVATE | SWP_NOMOVE);
+            if (IsIconic(target)) ShowWindowAsync(target, SW_SHOWNOACTIVATE);
+            if (!game) {
+                RECT wr{};
+                GetWindowRect(target, &wr);
+                if ((wr.right - wr.left) != static_cast<int>(kCapW) || (wr.bottom - wr.top) != static_cast<int>(kCapH))
+                    SetWindowPos(target, HWND_BOTTOM, 0, 0, static_cast<int>(kCapW), static_cast<int>(kCapH),
+                                 SWP_NOACTIVATE | SWP_NOMOVE);
             }
 
             if (use_wgc) {
-                if (wgc_cap.poll_to_shm(g_frame) && !logged_wincap_first) {
+                if (wgc_cap.poll_to_shm(g_frame, game ? target : nullptr) && !logged_wincap_first) {
                     logged_wincap_first = true;
                     char msg[128];
                     int32_t s = g_frame->active_slot & 1;
@@ -3907,6 +3947,7 @@ DWORD WINAPI win_capture_thread(LPVOID) {
                              g_frame->slot_w[s], g_frame->slot_h[s]);
                     log_info(msg);
                 }
+                if (game && !logged_wincap_first && GetTickCount64() - started > 5000) break;
             } else if (bits && mem_dc) {
                 BOOL ok = PrintWindow(target, mem_dc, 2u /*PW_RENDERFULLCONTENT*/);
                 if (!ok) ok = PrintWindow(target, mem_dc, 0u);
@@ -3917,7 +3958,7 @@ DWORD WINAPI win_capture_thread(LPVOID) {
                         ReleaseDC(target, wdc);
                     }
                 }
-                if (ok) {
+                if (ok && capture_running(generation)) {
                     GdiFlush();
                     int32_t next_slot = (g_frame->active_slot ^ 1) & 1;
                     bgra_to_rgba_sse2_copy(g_frame->pixels[next_slot],
@@ -3942,14 +3983,16 @@ DWORD WINAPI win_capture_thread(LPVOID) {
             }
         }
 
-        // Forward TV-mapped mouse clicks, scrolling, and keyboard typing straight to Chromium child or top HWND!
-        if (g_input && g_input->active) {
+        // Forward TV-mapped mouse and keyboard events to the child or top-level HWND.
+        if (capture_running(generation) && g_input && g_input->active) {
             RECT crc{};
             GetClientRect(target, &crc);
             int cw = (crc.right - crc.left > 10) ? (crc.right - crc.left) : static_cast<int>(kCapW);
             int ch = (crc.bottom - crc.top > 10) ? (crc.bottom - crc.top) : static_cast<int>(kCapH);
             int cx = static_cast<int>((static_cast<float>(g_input->reserved[1]) / 10000.0f) * cw);
             int cy = static_cast<int>((static_cast<float>(g_input->reserved[2]) / 10000.0f) * ch);
+            cx = std::clamp(cx, 0, cw - 1);
+            cy = std::clamp(cy, 0, ch - 1);
             HWND msg_hwnd = target;
             int tx = cx, ty = cy;
             POINT cpt{ cx, cy };
@@ -4011,8 +4054,27 @@ DWORD WINAPI win_capture_thread(LPVOID) {
     if (bmp) DeleteObject(bmp);
     if (mem_dc) DeleteDC(mem_dc);
     if (screen_dc) ReleaseDC(nullptr, screen_dc);
-    g_wincap_active.store(false, std::memory_order_relaxed);
-    g_wincap_hwnd.store(nullptr, std::memory_order_relaxed);
+}
+
+DWORD WINAPI win_capture_thread(LPVOID param) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    const auto generation = reinterpret_cast<uintptr_t>(param);
+    const bool game = g_capture_route.load() == CaptureRoute::Game;
+    // Games can replace their splash HWND, change graphics API or recreate the window.
+    // Keep looking for a new target for this session only, even after a slow startup.
+    while (capture_running(generation)) {
+        if (g_frame && g_frame->capture_method && g_frame->capture_method != 4 && g_frame->capture_method != 5) break;
+        FindChildAppCtx ctx{g_vc_pid.load(), g_vc_job, nullptr, 0};
+        if (!ctx.root_pid) break;
+        EnumWindows(enum_child_app_wnd_cb, reinterpret_cast<LPARAM>(&ctx));
+        if (ctx.best && IsWindow(ctx.best) && capture_running(generation)) {
+            capture_window(ctx.best, game, generation);
+            if (!capture_running(generation)) break;
+            g_wincap_active.store(false);
+            g_wincap_hwnd.store(nullptr);
+        }
+        Sleep(150);
+    }
     return 0;
 }
 
@@ -4046,6 +4108,7 @@ void detach_tv_bink() {
 void stop_vc_session(bool keep_tv_attached = false) {
     bool was_active = g_console_active.exchange(false);
     g_wincap_stop.store(true, std::memory_order_relaxed);
+    ++g_wincap_generation;
     g_wincap_active.store(false, std::memory_order_relaxed);
     HWND wc_hwnd = g_wincap_hwnd.exchange(nullptr, std::memory_order_relaxed);
     if (wc_hwnd && IsWindow(wc_hwnd)) {
@@ -4147,6 +4210,7 @@ bool start_vc_session() {
     g_frame->vc_ready = 0;
     g_frame->vc_shutdown_req = 0;
     g_frame->frame_count = 0;
+    g_frame->capture_method = 0;
     g_frame->last_hr = 0;
 
     memset(g_input->dik_keys, 0, sizeof(g_input->dik_keys));
@@ -4195,7 +4259,12 @@ bool start_vc_session() {
     g_wincap_hwnd.store(nullptr, std::memory_order_relaxed);
     g_vc_spawning.store(true);
 
-    HANDLE th = CreateThread(nullptr, 0, spawn_vc_thread, nullptr, 0, nullptr);
+    // Keep launch environment, capture, and retry policy consistent for the entire session.
+    const bool desktop = game.capture.empty() || game.capture == "window";
+    g_capture_route = use_game_proxy(game) ? CaptureRoute::Proxy
+                                         : (desktop ? CaptureRoute::Desktop : CaptureRoute::Game);
+    const uintptr_t generation = ++g_wincap_generation;
+    HANDLE th = CreateThread(nullptr, 0, spawn_vc_thread, reinterpret_cast<LPVOID>(generation), 0, nullptr);
     if (!th) {
         g_vc_spawning.store(false);
         stop_vc_session();
@@ -4203,11 +4272,6 @@ bool start_vc_session() {
         return false;
     }
     CloseHandle(th);
-    // ONLY launch Window Capture thread for apps WITHOUT d3d8.dll / dxgi.dll (e.g. Chrome/Edge/Firefox)!
-    if (!game_has_proxy_dll(game.exe)) {
-        HANDLE wth = CreateThread(nullptr, 0, win_capture_thread, nullptr, 0, nullptr);
-        if (wth) CloseHandle(wth);
-    }
 
     log_info("vc_console: Direct TV launch — spawning " + game.name + " asynchronously");
     return true;
@@ -4491,14 +4555,27 @@ void update_input_forwarding(double dt_s) {
             if ((b & XBTN_DPAD_LEFT)  || xs.Gamepad.sThumbLX < -dz) { dik[DIK_A] = 0x80; dik[DIK_LEFT] = 0x80;  vk_out['A'] = 0x80; vk_out[VK_LEFT] = 0x80;  key_cnt++; }
             if ((b & XBTN_DPAD_RIGHT) || xs.Gamepad.sThumbLX >  dz) { dik[DIK_D] = 0x80; dik[DIK_RIGHT] = 0x80; vk_out['D'] = 0x80; vk_out[VK_RIGHT] = 0x80; key_cnt++; }
 
-            const SHORT rdz = 8689;
-            if (std::abs(static_cast<int>(xs.Gamepad.sThumbRX)) > rdz) {
-                int32_t dx = static_cast<int32_t>((xs.Gamepad.sThumbRX / 32767.0f) * 18.0f);
-                InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), dx);
-            }
-            if (std::abs(static_cast<int>(xs.Gamepad.sThumbRY)) > rdz) {
-                int32_t dy = static_cast<int32_t>((-xs.Gamepad.sThumbRY / 32767.0f) * 14.0f);
-                InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), dy);
+            const float rx = static_cast<float>(xs.Gamepad.sThumbRX) / 32767.0f;
+            const float ry = static_cast<float>(xs.Gamepad.sThumbRY) / 32767.0f;
+            const float rmag = std::sqrt(rx * rx + ry * ry);
+            constexpr float kRdz = 0.16f;
+            static float s_kbm_rx_acc = 0.0f;
+            static float s_kbm_ry_acc = 0.0f;
+            if (rmag > kRdz) {
+                float rnorm = std::min(1.0f, (rmag - kRdz) / (1.0f - kRdz));
+                float rcurv = rnorm * (0.35f + 0.65f * rnorm);
+                float dt_c = static_cast<float>(std::clamp(dt_s, 0.001, 0.05));
+                s_kbm_rx_acc += (rx / rmag) * rcurv * 950.0f * dt_c;
+                s_kbm_ry_acc += (-ry / rmag) * rcurv * 720.0f * dt_c;
+                int32_t dx = static_cast<int32_t>(s_kbm_rx_acc);
+                int32_t dy = static_cast<int32_t>(s_kbm_ry_acc);
+                s_kbm_rx_acc -= static_cast<float>(dx);
+                s_kbm_ry_acc -= static_cast<float>(dy);
+                if (dx != 0) InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), dx);
+                if (dy != 0) InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), dy);
+            } else {
+                s_kbm_rx_acc = 0.0f;
+                s_kbm_ry_acc = 0.0f;
             }
 
             if (xs.Gamepad.bRightTrigger > 60) {
@@ -5280,7 +5357,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             } else {
                 // Auto-retry ONLY for proxy-DLL games (e.g. gta-vc.exe) if stalled at 0% CPU during cold start — never kill Chrome/WindowCapture!
                 if (g_frame && !g_frame->vc_ready && g_frame->write_seq == 0 &&
-                    !g_wincap_active.load(std::memory_order_relaxed) && game_has_proxy_dll(get_active_game().exe)) {
+                    g_capture_route.load() == CaptureRoute::Proxy) {
                     g_vc_spawn_wait_s += dt_seconds;
                     if (g_vc_spawn_wait_s >= 18.0 && g_vc_retry_count < 2) {
                         g_vc_spawn_wait_s = 0.0;
@@ -6288,7 +6365,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     }
 
     ensure_yuv_worker_started();
-    log_info("ViceBox Console v1.2.0 initialized (VISE ABI 1.10 + Single-Slot Ping-Pong 3D TV + Calibrated YUV + WGC/DX11/DX8 + Native Gamepad)");
+    log_info("ViceBox Console v1.3.0 initialized (VISE ABI 1.10 + Single-Slot Ping-Pong 3D TV + Calibrated YUV + WGC/DX11/DX8/Game Capture + Native Gamepad)");
     return VISE_OK;
 }
 

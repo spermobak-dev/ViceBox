@@ -32,7 +32,7 @@
                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                         <Image Source="pack://application:,,,/Assets/vicebox.png" Width="26" Height="26" Margin="0,0,10,0" RenderOptions.BitmapScalingMode="HighQuality"/>
                         <TextBlock Text="ViceBox" FontFamily="{StaticResource FontDisplay}" Foreground="{StaticResource TextPrimary}" FontWeight="Bold" FontSize="18" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtAppVersion" Text="1.2.0" Foreground="{StaticResource TextMuted}" FontSize="13" Margin="8,2,0,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtAppVersion" Text="1.3.0" Foreground="{StaticResource TextMuted}" FontSize="13" Margin="8,2,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
 
                     <!-- Single-Line Horizontal Navigation -->
@@ -207,7 +207,7 @@
 
                             <!-- Component Status Rows (Plain Typography) -->
                             <StackPanel>
-                                <TextBlock x:Name="TxtUpdateStatus" Text="ViceBox 1.2.0" FontSize="14" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="TxtUpdateStatus" Text="ViceBox 1.3.0" FontSize="14" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
                                 <TextBlock x:Name="TxtViseUpdateStatus" Text="VISE —" FontSize="14" Foreground="{StaticResource TextSecondary}" Margin="0,6,0,0" TextWrapping="Wrap"/>
                             </StackPanel>
 
@@ -260,7 +260,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel>
                             <TextBlock x:Name="LblSecGamesTitle" Text="Библиотека игр" FontFamily="{StaticResource FontDisplay}" FontSize="24" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
-                            <TextBlock x:Name="LblSecGamesDesc" Text="До 8 игр на консоли: DirectX 8, DirectX 11 или захват окна. Прокси-DLL не влияют на обычный запуск." FontSize="14" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="LblSecGamesDesc" Text="Для Vulkan, OpenGL и DirectX 9, 10 или 12 включите в игре оконный режим или окно без рамки." FontSize="14" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                         <Button x:Name="BtnSyncProxies" Grid.Column="1" Style="{StaticResource QuietBtn}" Height="40" Content="Обновить прокси" VerticalAlignment="Center" Margin="12,0,8,0" Click="BtnSyncProxies_Click"/>
                         <Button x:Name="BtnAddGame" Grid.Column="2" Style="{StaticResource PrimaryBtn}" Height="40" Content="+ Добавить игру" VerticalAlignment="Center" Click="BtnAddGame_Click"/>
@@ -309,7 +309,11 @@
                                 </StackPanel>
                                 <StackPanel Grid.Column="2">
                                     <TextBlock x:Name="LblEditEngine" Text="Способ захвата" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
-                                    <ComboBox x:Name="CmbEditEngine" Style="{StaticResource DarkComboBox}"/>
+                                    <ComboBox x:Name="CmbEditEngine" SelectedValuePath="Key" Style="{StaticResource DarkComboBox}">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate><TextBlock Text="{Binding Value}"/></DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
                                 </StackPanel>
                             </Grid>
 
@@ -449,6 +453,68 @@
 
                                 <TextBlock x:Name="LblKeyMode3d" Grid.Row="4" Grid.Column="0" Text="Режим 3D ТВ / 2D" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
                                 <Button x:Name="BtnKeyMode3d" Grid.Row="4" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="PgDn" Tag="2" Click="BtnRebind_Click" VerticalAlignment="Center"/>
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Phone Apps Section (TikTok & YouTube on Jason's Phone) -->
+                    <Border Height="1" Background="{StaticResource BorderHairline}" Margin="0,24,0,22"/>
+
+                    <TextBlock x:Name="LblSecPhoneTitle" Text="Телефон Джейсона (TikTok и YouTube)" FontFamily="{StaticResource FontDisplay}" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                    <TextBlock x:Name="LblSecPhoneDesc" Text="Добавляет иконки TikTok и YouTube прямо в телефон GTA VI." FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,16" TextWrapping="Wrap"/>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.35*"/>
+                            <ColumnDefinition Width="1"/>
+                            <ColumnDefinition Width="1*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Margin="0,0,28,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="220"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="42"/>
+                                    <RowDefinition Height="46"/>
+                                    <RowDefinition Height="46"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock x:Name="LblPhoneEnabled" Grid.Row="0" Grid.Column="0" Text="TikTok и YouTube на телефоне" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <CheckBox x:Name="ChkPhoneEnabled" Grid.Row="0" Grid.Column="1" Style="{StaticResource HardwareToggle}" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblPhoneYtMode" Grid.Row="1" Grid.Column="0" Text="Иконка YouTube открывает" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="CmbPhoneYtMode" Grid.Row="1" Grid.Column="1" Style="{StaticResource DarkComboBox}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblPhoneProxy" Grid.Row="2" Grid.Column="0" Text="Прокси (пусто = VPN / система)" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <TextBox x:Name="TxtPhoneProxy" Grid.Row="2" Grid.Column="1" Style="{StaticResource DarkTextBox}" VerticalAlignment="Center" ToolTip="e.g. socks5://127.0.0.1:1080 or http://127.0.0.1:2080"/>
+                            </Grid>
+                        </StackPanel>
+
+                        <Border Grid.Column="1" Background="{StaticResource BorderHairline}"/>
+
+                        <StackPanel Grid.Column="2" Margin="28,0,0,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="42"/>
+                                    <RowDefinition Height="42"/>
+                                    <RowDefinition Height="46"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock x:Name="LblPhoneHints" Grid.Row="0" Grid.Column="0" Text="Подсказки клавиш на телефоне" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <CheckBox x:Name="ChkPhoneHints" Grid.Row="0" Grid.Column="1" Style="{StaticResource HardwareToggle}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblPhoneGpu" Grid.Row="1" Grid.Column="0" Text="GPU-ускорение WebView2" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <CheckBox x:Name="ChkPhoneGpu" Grid.Row="1" Grid.Column="1" Style="{StaticResource HardwareToggle}" VerticalAlignment="Center"/>
+
+                                <TextBlock x:Name="LblPhoneMouseKey" Grid.Row="2" Grid.Column="0" Text="Режим мыши в телефоне (также СКМ)" FontSize="14" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnPhoneMouseKey" Grid.Row="2" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="F7" Width="96" Tag="5" Click="BtnRebind_Click" VerticalAlignment="Center"/>
                             </Grid>
                         </StackPanel>
                     </Grid>

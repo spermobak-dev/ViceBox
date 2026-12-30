@@ -6,7 +6,11 @@ Grand Theft Auto Vice City/
 
 # External SDKs, toolchains & runner bundles
 sdk/
-tools/
+tools/*
+!tools/VicePhoneWeb/
+tools/VicePhoneWeb/*
+!tools/VicePhoneWeb/*.cs
+!tools/VicePhoneWeb/*.csproj
 vise-runner/
 
 # Build artifacts & compiled binaries

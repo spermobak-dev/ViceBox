@@ -40,7 +40,7 @@ Write-Host "Using zig: $zig" -ForegroundColor Cyan
 Write-Host "Using VISE SDK: $ViseSdkInclude" -ForegroundColor Cyan
 
 # 1. Build 32-bit d3d8.dll proxy (DirectX 8 games, e.g., GTA: Vice City)
-Write-Host "[1/5] Building 32-bit d3d8.dll..." -ForegroundColor Yellow
+Write-Host "[1/7] Building 32-bit d3d8.dll..." -ForegroundColor Yellow
 & $zig c++ -target x86-windows-gnu -std=c++17 -O2 -shared `
     "$root\src\vc_proxy\d3d8_proxy.cpp" `
     "$root\src\vc_proxy\d3d8.def" `
@@ -49,7 +49,7 @@ Write-Host "[1/5] Building 32-bit d3d8.dll..." -ForegroundColor Yellow
 if ($LASTEXITCODE -ne 0) { throw "d3d8.dll build failed ($LASTEXITCODE)" }
 
 # 2. Build 32-bit dinput8.dll proxy
-Write-Host "[2/5] Building 32-bit dinput8.dll..." -ForegroundColor Yellow
+Write-Host "[2/7] Building 32-bit dinput8.dll..." -ForegroundColor Yellow
 & $zig c++ -target x86-windows-gnu -std=c++17 -O2 -shared `
     "$root\src\vc_proxy\dinput8_proxy.cpp" `
     "$root\src\vc_proxy\dinput8.def" `
@@ -58,7 +58,7 @@ Write-Host "[2/5] Building 32-bit dinput8.dll..." -ForegroundColor Yellow
 if ($LASTEXITCODE -ne 0) { throw "dinput8.dll build failed ($LASTEXITCODE)" }
 
 # 3. Build 64-bit dxgi.dll proxy (DirectX 11 / Unity games)
-Write-Host "[3/5] Building 64-bit dxgi.dll..." -ForegroundColor Yellow
+Write-Host "[3/7] Building 64-bit dxgi.dll..." -ForegroundColor Yellow
 & $zig c++ -target x86_64-windows-gnu -std=c++17 -O2 -shared `
     "$root\src\dx11_proxy\dxgi_proxy.cpp" `
     "$root\src\dx11_proxy\dxgi.def" `
@@ -66,33 +66,58 @@ Write-Host "[3/5] Building 64-bit dxgi.dll..." -ForegroundColor Yellow
     -luser32 -lkernel32 -lwinmm -luuid
 if ($LASTEXITCODE -ne 0) { throw "dxgi.dll build failed ($LASTEXITCODE)" }
 
-# 4. Build 64-bit vc_console.asi VISE plugin
-Write-Host "[4/5] Building 64-bit vc_console.asi..." -ForegroundColor Yellow
+# 4. Build 64-bit vc_console.asi VISE plugin (3D TV Console)
+Write-Host "[4/7] Building 64-bit vc_console.asi..." -ForegroundColor Yellow
 & $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -shared `
     -I"$ViseSdkInclude" `
     "$root\src\vise_plugin\vc_console.cpp" `
     -o "$build\vc_console.asi" `
-    -luser32 -lkernel32 -lshell32 -lgdi32
+    -luser32 -lkernel32 -lshell32 -lgdi32 -ldwmapi
 if ($LASTEXITCODE -ne 0) { throw "vc_console.asi build failed ($LASTEXITCODE)" }
 
-# 5. Build WPF GUI Launcher (ViceBoxLauncher.exe)
+# 5. Build 64-bit vice_phone.asi VISE plugin (TikTok & YouTube on Jason's Phone)
+Write-Host "[5/7] Building 64-bit vice_phone.asi..." -ForegroundColor Yellow
+& $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -shared `
+    -I"$ViseSdkInclude" `
+    "$root\src\vice_phone\vice_phone.cpp" `
+    -o "$build\vice_phone.asi" `
+    -luser32 -lkernel32
+if ($LASTEXITCODE -ne 0) { throw "vice_phone.asi build failed ($LASTEXITCODE)" }
+
+$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+$scFlag = if ($SelfContained) { "true" } else { "false" }
+
+# 6. Build VicePhoneWeb.exe (Slim WebView2 Host for TikTok & YouTube)
+if ($dotnet) {
+    Write-Host "[6/7] Building VicePhoneWeb.exe (Slim WebView2 Host)..." -ForegroundColor Yellow
+    $phoneProj = Join-Path $root "tools\VicePhoneWeb\VicePhoneWeb.csproj"
+    & dotnet publish $phoneProj -c Release -r win-x64 -p:SelfContained=$scFlag -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o "$build"
+    if ($LASTEXITCODE -ne 0) { throw "VicePhoneWeb build failed ($LASTEXITCODE)" }
+    Get-ChildItem "$build\Microsoft.Web.WebView2.*.xml" -ErrorAction SilentlyContinue | Remove-Item -Force
+} else {
+    Write-Host "[6/7] Skipping VicePhoneWeb (dotnet SDK not found)." -ForegroundColor DarkYellow
+}
+
+# 7. Build WPF GUI Launcher (ViceBoxLauncher.exe)
 if (-not $SkipLauncher) {
-    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
     if ($dotnet) {
-        Write-Host "[5/5] Building ViceBoxLauncher.exe (WPF GUI)..." -ForegroundColor Yellow
+        Write-Host "[7/7] Building ViceBoxLauncher.exe (WPF GUI)..." -ForegroundColor Yellow
         $launcherProj = Join-Path $root "launcher\ViceBoxLauncher\ViceBoxLauncher.csproj"
-        $scFlag = if ($SelfContained) { "true" } else { "false" }
         & dotnet publish $launcherProj -c Release -r win-x64 -p:SelfContained=$scFlag -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o "$build"
         if ($LASTEXITCODE -ne 0) { throw "ViceBoxLauncher build failed ($LASTEXITCODE)" }
     } else {
-        Write-Host "[5/5] Skipping ViceBoxLauncher (dotnet SDK not found)." -ForegroundColor DarkYellow
+        Write-Host "[7/7] Skipping ViceBoxLauncher (dotnet SDK not found)." -ForegroundColor DarkYellow
     }
 }
 
-# Copy clean example config if vc_console.ini not yet in build/
+# Copy clean example configs to build/
 $exampleIni = Join-Path $root "vc_console.example.ini"
 if (Test-Path $exampleIni) {
     Copy-Item -LiteralPath $exampleIni -Destination (Join-Path $build "vc_console.ini") -Force
+}
+$examplePhoneIni = Join-Path $root "vice_phone.example.ini"
+if (Test-Path $examplePhoneIni) {
+    Copy-Item -LiteralPath $examplePhoneIni -Destination (Join-Path $build "vice_phone.ini") -Force
 }
 
 Write-Host ""

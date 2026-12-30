@@ -27,7 +27,7 @@ struct VcFrameShm {
     volatile int32_t vc_ready;
     volatile int32_t vc_shutdown_req;
     uint32_t frame_count;
-    uint32_t capture_method; /* 1=CopyRects, 2=LockBackBuffer, 3=GDI */
+    uint32_t capture_method; /* 1=CopyRects, 2=LockBackBuffer, 3=GDI, 4=PrintWindow, 5=WGC, 11=DX11 */
     uint32_t last_hr;
     uint8_t pixels[2][VC_IPC_SLOT_BYTES];
 };

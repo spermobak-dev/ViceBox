@@ -5,7 +5,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-Write-Host "=== ViceBox Console Mod Uninstaller ===" -ForegroundColor Cyan
+Write-Host "=== ViceBox Console & Phone Mod Uninstaller ===" -ForegroundColor Cyan
 
 if (Get-Process -Name "vodka","vodka-continued","vodka_continued","tequila","larp","lmb","larpcity","larp-more-better","anachronic","flamingo","FlamingoLauncher" -ErrorAction SilentlyContinue) {
     Write-Host "[!] Please close GTA VI runner before uninstalling!" -ForegroundColor Red
@@ -17,7 +17,11 @@ $VodkaDir = $RunnerDir
 foreach ($p in @(
     (Join-Path $VodkaDir "plugins\vc_console.asi"),
     (Join-Path $VodkaDir "plugins\.disabled\vc_console.asi"),
-    (Join-Path $VodkaDir "plugins\vc_console.ini")
+    (Join-Path $VodkaDir "plugins\vc_console.ini"),
+    (Join-Path $VodkaDir "plugins\vice_phone.asi"),
+    (Join-Path $VodkaDir "plugins\.disabled\vice_phone.asi"),
+    (Join-Path $VodkaDir "plugins\VicePhoneWeb.exe"),
+    (Join-Path $VodkaDir "plugins\vice_phone.ini")
 )) {
     if (Test-Path -LiteralPath $p) {
         Remove-Item -LiteralPath $p -Force

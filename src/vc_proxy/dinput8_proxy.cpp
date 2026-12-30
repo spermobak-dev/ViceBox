@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include "../common/vc_ipc.h"
@@ -99,6 +100,8 @@ struct TrackedDevice {
     DWORD seq;
     LONG axis_min;
     LONG axis_max;
+    bool rstick_probed;
+    bool rstick_uses_z_rz;
 };
 
 typedef HRESULT (WINAPI *PFN_DI8Create)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
@@ -133,6 +136,15 @@ VcInputShm* g_input = nullptr;
 CRITICAL_SECTION g_lock;
 bool g_lock_init = false;
 TrackedDevice g_devs[16] = {};
+
+// Smooth frame-rate-independent Right Stick -> Mouse Look converter (for GTA: Vice City Standard Controls)
+LARGE_INTEGER g_qpc_freq = {};
+LARGE_INTEGER g_last_rstick_qpc = {};
+float g_rstick_acc_x = 0.0f;
+float g_rstick_acc_y = 0.0f;
+// Fallback right-stick state captured from raw DirectInput (e.g. native DualSense/DualShock without XInput)
+volatile LONG g_di_rstick_packed = 0; // low 16 = int16 rx, high 16 = int16 ry (+up)
+volatile DWORD g_di_rstick_ts_ms = 0;
 
 PFN_CreateDevice g_orig_CreateDevice = nullptr;
 PFN_SetProperty g_orig_SetProperty = nullptr;
@@ -223,6 +235,8 @@ void track_device(void* ptr, DevKind kind) {
             memset(d.prev_btns, 0, sizeof(d.prev_btns));
             d.axis_min = 0;
             d.axis_max = 65535;
+            d.rstick_probed = false;
+            d.rstick_uses_z_rz = false;
             LeaveCriticalSection(&g_lock);
             return;
         }
@@ -236,6 +250,8 @@ void track_device(void* ptr, DevKind kind) {
             d.seq = 1;
             d.axis_min = 0;
             d.axis_max = 65535;
+            d.rstick_probed = false;
+            d.rstick_uses_z_rz = false;
             break;
         }
     }
@@ -282,10 +298,18 @@ void fill_joystick_from_ipc(DWORD cbData, LPVOID lpvData, LONG axis_min, LONG ax
     js->lY  = scale_axis(-static_cast<int32_t>(ly)); // DirectInput Y is inverted vs XInput
     js->lRx = scale_axis(rx);
     js->lRy = scale_axis(-static_cast<int32_t>(ry));
-    // Combined triggers on Z axis (standard Xbox DirectInput layout)
-    int32_t z_val = (static_cast<int32_t>(lt) - static_cast<int32_t>(rt)) * 128;
-    js->lZ  = scale_axis(z_val);
-    js->lRz = js->lRy;
+    // Combined triggers on Z axis by default, or Right Stick X/Y on Z/Rz when triggers are idle
+    // (GTA: Vice City Classic Controls reads lZ/lRz for right stick!).
+    bool triggers_idle = (lt < 25 && rt < 25);
+    bool rstick_moved = (rx > 5200 || rx < -5200 || ry > 5200 || ry < -5200);
+    if (triggers_idle && rstick_moved) {
+        js->lZ  = scale_axis(rx);
+        js->lRz = scale_axis(-static_cast<int32_t>(ry));
+    } else {
+        int32_t z_val = (static_cast<int32_t>(lt) - static_cast<int32_t>(rt)) * 128;
+        js->lZ  = scale_axis(z_val);
+        js->lRz = js->lRy;
+    }
 
     // D-Pad -> POV hat (hundredths of a degree, 0=N, 9000=E, 18000=S, 27000=W)
     bool du = (btns & 0x0001u) != 0;
@@ -353,6 +377,83 @@ HRESULT WINAPI hook_SetCoop(void* self, HWND hwnd, DWORD flags) {
     return DI_OK_VAL;
 }
 
+void add_right_stick_to_mouse(LONG& dx, LONG& dy) {
+    // Only apply in DirectInput / Native mode (bit 1 of reserved[7]).
+    // In KBM Emulation mode (bit 1 == 0), vc_console.cpp already feeds right stick into mouse_dx/dy.
+    if (!g_input || !g_input->active || (g_input->reserved[7] & 2u) == 0) {
+        g_rstick_acc_x = 0.0f;
+        g_rstick_acc_y = 0.0f;
+        g_last_rstick_qpc.QuadPart = 0;
+        return;
+    }
+
+    int16_t raw_rx = 0;
+    int16_t raw_ry = 0;
+    bool have_stick = false;
+    if ((g_input->reserved[7] & 1u) != 0) {
+        uint32_t r6 = g_input->reserved[6];
+        raw_rx = static_cast<int16_t>(r6 & 0xFFFFu);
+        raw_ry = static_cast<int16_t>((r6 >> 16) & 0xFFFFu);
+        have_stick = true;
+    } else {
+        DWORD now_ms = GetTickCount();
+        DWORD ts = static_cast<DWORD>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&g_di_rstick_ts_ms), 0, 0));
+        if (ts != 0 && (now_ms - ts) < 150u) {
+            uint32_t packed = static_cast<uint32_t>(InterlockedCompareExchange(&g_di_rstick_packed, 0, 0));
+            raw_rx = static_cast<int16_t>(packed & 0xFFFFu);
+            raw_ry = static_cast<int16_t>((packed >> 16) & 0xFFFFu);
+            have_stick = true;
+        }
+    }
+
+    if (!have_stick) {
+        g_rstick_acc_x = 0.0f;
+        g_rstick_acc_y = 0.0f;
+        g_last_rstick_qpc.QuadPart = 0;
+        return;
+    }
+
+    if (g_qpc_freq.QuadPart == 0) QueryPerformanceFrequency(&g_qpc_freq);
+    LARGE_INTEGER now_qpc{};
+    QueryPerformanceCounter(&now_qpc);
+    double dt = 0.016;
+    if (g_last_rstick_qpc.QuadPart != 0 && g_qpc_freq.QuadPart > 0) {
+        dt = static_cast<double>(now_qpc.QuadPart - g_last_rstick_qpc.QuadPart) / static_cast<double>(g_qpc_freq.QuadPart);
+        if (dt < 0.0) dt = 0.0;
+        if (dt > 0.05) dt = 0.05;
+    }
+    g_last_rstick_qpc = now_qpc;
+
+    float rx = static_cast<float>(raw_rx) / 32767.0f;
+    float ry = static_cast<float>(raw_ry) / 32767.0f;
+    float mag = sqrtf(rx * rx + ry * ry);
+    constexpr float kDeadzone = 0.16f;
+    if (mag <= kDeadzone) {
+        g_rstick_acc_x = 0.0f;
+        g_rstick_acc_y = 0.0f;
+        return;
+    }
+
+    float norm = (mag - kDeadzone) / (1.0f - kDeadzone);
+    if (norm > 1.0f) norm = 1.0f;
+    // Smooth non-linear curve: fine aiming at small tilts, crisp turning at full deflection
+    float curved = norm * (0.35f + 0.65f * norm);
+    float dir_x = rx / mag;
+    float dir_y = -ry / mag; // +ry (stick UP) -> negative mouse lY (look UP)
+
+    constexpr float kSpeedX = 950.0f; // DirectInput mouse counts/sec
+    constexpr float kSpeedY = 720.0f;
+    g_rstick_acc_x += dir_x * curved * kSpeedX * static_cast<float>(dt);
+    g_rstick_acc_y += dir_y * curved * kSpeedY * static_cast<float>(dt);
+
+    LONG ix = static_cast<LONG>(g_rstick_acc_x);
+    LONG iy = static_cast<LONG>(g_rstick_acc_y);
+    g_rstick_acc_x -= static_cast<float>(ix);
+    g_rstick_acc_y -= static_cast<float>(iy);
+    dx += ix;
+    dy += iy;
+}
+
 HRESULT WINAPI hook_GetDeviceState(void* self, DWORD cbData, LPVOID lpvData) {
     ensure_ipc();
     if (!lpvData) return E_POINTER;
@@ -374,6 +475,7 @@ HRESULT WINAPI hook_GetDeviceState(void* self, DWORD cbData, LPVOID lpvData) {
             LONG dx = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_input->mouse_dx), 0);
             LONG dy = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_input->mouse_dy), 0);
             LONG dz = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_input->mouse_dz), 0);
+            add_right_stick_to_mouse(dx, dy);
             auto* ms = reinterpret_cast<DIMOUSESTATE8*>(lpvData);
             ms->lX = dx;
             ms->lY = dy;
@@ -404,7 +506,61 @@ HRESULT WINAPI hook_GetDeviceState(void* self, DWORD cbData, LPVOID lpvData) {
                 if (g_orig_Poll) g_orig_Poll(self);
                 hr = g_orig_GetDeviceState(self, cbData, lpvData);
             }
-            if (SUCCEEDED(hr)) return DI_OK_VAL;
+            if (SUCCEEDED(hr)) {
+                if (cbData >= sizeof(DIJOYSTATE8)) {
+                    auto* js = reinterpret_cast<DIJOYSTATE8*>(lpvData);
+                    if ((g_input->reserved[7] & 1u) != 0) {
+                        // XInput controller connected: ensure Classic Controls (lZ/lRz) ALSO sees the right stick
+                        // when LT/RT triggers are idle (Xbox DirectInput normally leaves lRz dead!).
+                        uint32_t r4 = g_input->reserved[4];
+                        uint32_t r6 = g_input->reserved[6];
+                        uint8_t lt = static_cast<uint8_t>((r4 >> 16) & 0xFFu);
+                        uint8_t rt = static_cast<uint8_t>((r4 >> 24) & 0xFFu);
+                        int16_t rx = static_cast<int16_t>(r6 & 0xFFFFu);
+                        int16_t ry = static_cast<int16_t>((r6 >> 16) & 0xFFFFu);
+                        if (lt < 25 && rt < 25 && (rx > 5200 || rx < -5200 || ry > 5200 || ry < -5200)) {
+                            auto scale_axis = [&](int32_t v) -> LONG {
+                                double norm = (static_cast<double>(v) + 32768.0) / 65535.0;
+                                if (norm < 0.0) norm = 0.0;
+                                if (norm > 1.0) norm = 1.0;
+                                return amin + static_cast<LONG>(norm * static_cast<double>(amax - amin) + 0.5);
+                            };
+                            js->lZ  = scale_axis(rx);
+                            js->lRz = scale_axis(-static_cast<int32_t>(ry));
+                        }
+                    } else if (amax > amin) {
+                        // Pure DirectInput controller (e.g. native DualSense / DualShock without XInput):
+                        // auto-detect right-stick axis pair (PS4/PS5 HID uses lZ/lRz with lRx/lRy triggers at amin)
+                        LONG center = (amin + amax) / 2;
+                        LONG half = (amax - amin) / 2;
+                        if (half > 0) {
+                            if (dev && !dev->rstick_probed) {
+                                bool rx_near_min = (js->lRx - amin) < (half / 3);
+                                bool ry_near_min = (js->lRy - amin) < (half / 3);
+                                bool z_near_ctr  = abs(js->lZ  - center) < (half / 2);
+                                bool rz_near_ctr = abs(js->lRz - center) < (half / 2);
+                                dev->rstick_uses_z_rz = (rx_near_min && ry_near_min && z_near_ctr && rz_near_ctr) ||
+                                                        (z_near_ctr && rz_near_ctr && !(abs(js->lRx - center) < (half / 2) && abs(js->lRy - center) < (half / 2)));
+                                dev->rstick_probed = true;
+                            }
+                            bool use_z_rz = dev ? dev->rstick_uses_z_rz : false;
+                            LONG ax = use_z_rz ? js->lZ  : js->lRx;
+                            LONG ay = use_z_rz ? js->lRz : js->lRy;
+                            double nx = static_cast<double>(ax - center) / static_cast<double>(half);
+                            double ny = -static_cast<double>(ay - center) / static_cast<double>(half); // +up
+                            if (nx < -1.0) nx = -1.0; else if (nx > 1.0) nx = 1.0;
+                            if (ny < -1.0) ny = -1.0; else if (ny > 1.0) ny = 1.0;
+                            int16_t rx16 = static_cast<int16_t>(nx * 32767.0);
+                            int16_t ry16 = static_cast<int16_t>(ny * 32767.0);
+                            uint32_t packed = static_cast<uint32_t>(static_cast<uint16_t>(rx16)) |
+                                              (static_cast<uint32_t>(static_cast<uint16_t>(ry16)) << 16);
+                            InterlockedExchange(&g_di_rstick_packed, static_cast<LONG>(packed));
+                            InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_di_rstick_ts_ms), static_cast<LONG>(GetTickCount()));
+                        }
+                    }
+                }
+                return DI_OK_VAL;
+            }
         }
         // Fallback: synthesize exact DirectInput8 joystick state from IPC raw XInput
         fill_joystick_from_ipc(cbData, lpvData, amin, amax);

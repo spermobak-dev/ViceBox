@@ -54,7 +54,9 @@ public class LocalizationService
 
         // Games tab
         ["sec_games_title"] = ("Библиотека игр", "Game library"),
-        ["sec_games_desc"] = ("До 8 игр на консоли: DirectX 8, DirectX 11 или захват окна. Прокси-DLL не влияют на обычный запуск.", "Up to 8 console games (DirectX 8, DirectX 11, or Window Capture). Proxy DLLs stay transparent outside GTA VI."),
+        ["sec_games_desc"] = ("До 8 игр на консоли. Для Vulkan, OpenGL и DirectX 9, 10 или 12 включите в игре оконный режим или окно без рамки.", "Up to 8 games. For Vulkan, OpenGL and DirectX 9, 10 or 12, use windowed or borderless mode in the game."),
+        ["engine_game"] = ("Vulkan / OpenGL / DX9, 10, 12", "Vulkan / OpenGL / DX9, 10, 12"),
+        ["no_proxy"] = ("Без DLL", "No DLL"),
         ["btn_add_game"] = ("+ Добавить игру", "+ Add game"),
         ["btn_sync_proxies"] = ("Обновить прокси", "Sync proxies"),
         ["lbl_default_badge"] = ("Основная", "Default"),
@@ -119,6 +121,18 @@ public class LocalizationService
         ["key_press_any"] = ("Нажмите клавишу...", "Press a key..."),
         ["btn_reset_keys"] = ("Сбросить", "Reset"),
         ["btn_save_settings"] = ("Сохранить настройки", "Save settings"),
+
+        // Phone apps (VicePhone: TikTok & YouTube)
+        ["sec_phone_title"] = ("Телефон Джейсона (TikTok и YouTube)", "Jason's Phone (TikTok & YouTube)"),
+        ["sec_phone_desc"] = ("Добавляет иконки TikTok и YouTube прямо в телефон GTA VI. F9 — быстрый вызов, F10 — окно входа/поиска, Tab — переключение, Y — Shorts / полный YouTube.", "Adds native TikTok and YouTube icons to Jason's phone in GTA VI. F9 quick toggle, F10 interactive/login window, Tab switch, Y Shorts / full YouTube."),
+        ["lbl_phone_enabled"] = ("TikTok и YouTube на телефоне", "TikTok & YouTube on phone"),
+        ["lbl_phone_yt_mode"] = ("Иконка YouTube открывает", "YouTube icon opens"),
+        ["phone_yt_shorts"] = ("YouTube Shorts (вертикальные)", "YouTube Shorts (vertical feed)"),
+        ["phone_yt_full"] = ("Полный YouTube (m.youtube.com)", "Full YouTube (m.youtube.com)"),
+        ["lbl_phone_proxy"] = ("Прокси (пусто = VPN / система)", "Proxy (empty = VPN / system)"),
+        ["lbl_phone_hints"] = ("Подсказки клавиш на телефоне", "Show control hints on phone"),
+        ["lbl_phone_gpu"] = ("GPU-ускорение WebView2", "WebView2 GPU acceleration"),
+        ["lbl_phone_mouse_key"] = ("Режим мыши в телефоне (также СКМ)", "Phone mouse cursor key (also MMB)"),
 
         // Auto-Updater (ViceBox + VISE via GitHub & GTAHub Mirror)
         ["sec_update_title"] = ("Обновления", "Updates"),

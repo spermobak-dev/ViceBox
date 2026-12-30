@@ -1,14 +1,16 @@
 ﻿param(
     [Alias("VodkaDir")]
     [string]$RunnerDir = "C:\Games\VODKA",
-    [string]$GameExe = ""
+    [string]$GameExe = "",
+    [ValidateSet('auto','game','window','dx8','dx11')]
+    [string]$CaptureMode = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $build = Join-Path $root "build"
 
-Write-Host "=== ViceBox Console Mod Installer (GTA VI: VODKA / Vodka Continued / TEQUILA / LARP / Anachronic + VISE) ===" -ForegroundColor Cyan
+Write-Host "=== ViceBox Console & Phone Mod Installer (GTA VI: VODKA / Vodka Continued / TEQUILA / LARP / Anachronic + VISE) ===" -ForegroundColor Cyan
 
 if (Get-Process -Name "vodka","vodka-continued","vodka_continued","tequila","larp","lmb","larpcity","larp-more-better","anachronic","flamingo","FlamingoLauncher" -ErrorAction SilentlyContinue) {
     Write-Host "[!] Please close GTA VI runner before installing!" -ForegroundColor Red
@@ -52,7 +54,7 @@ enable_overlay = true
 "@ | Set-Content -LiteralPath $iniPath -Encoding UTF8
 }
 
-# 2. Install vc_console.asi
+# 2. Install vc_console.asi (3D TV Console)
 $pluginsDir = Join-Path $VodkaDir "plugins"
 New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
 Copy-Item -LiteralPath (Join-Path $build "vc_console.asi") -Destination (Join-Path $pluginsDir "vc_console.asi") -Force
@@ -65,21 +67,69 @@ if (-not (Test-Path $dstIni) -and (Test-Path (Join-Path $root "vc_console.exampl
     Copy-Item -LiteralPath (Join-Path $root "vc_console.example.ini") -Destination $dstIni -Force
 }
 
-# 3. Optionally install proxy DLLs next to -GameExe
-if ($GameExe -and (Test-Path $GameExe)) {
+# 3. Install vice_phone.asi & VicePhoneWeb.exe (TikTok & YouTube on Jason's Phone)
+$phoneAsi = Join-Path $build "vice_phone.asi"
+$phoneWeb = Join-Path $build "VicePhoneWeb.exe"
+if (Test-Path $phoneAsi) {
+    Copy-Item -LiteralPath $phoneAsi -Destination (Join-Path $pluginsDir "vice_phone.asi") -Force
+    $disabledPhone = Join-Path $pluginsDir ".disabled\vice_phone.asi"
+    if (Test-Path $disabledPhone) { Remove-Item -LiteralPath $disabledPhone -Force }
+}
+if (Test-Path $phoneWeb) {
+    Copy-Item -LiteralPath $phoneWeb -Destination (Join-Path $pluginsDir "VicePhoneWeb.exe") -Force
+}
+$dstPhoneIni = Join-Path $pluginsDir "vice_phone.ini"
+if (-not (Test-Path $dstPhoneIni) -and (Test-Path (Join-Path $root "vice_phone.example.ini"))) {
+    Copy-Item -LiteralPath (Join-Path $root "vice_phone.example.ini") -Destination $dstPhoneIni -Force
+}
+
+# 4. Optional proxy installation. Architecture alone cannot identify the renderer.
+if ($GameExe -and (Test-Path -LiteralPath $GameExe -PathType Leaf)) {
+    $GameExe = (Get-Item -LiteralPath $GameExe).FullName
     $gameDir = Split-Path -Parent $GameExe
-    $bytes = [System.IO.File]::ReadAllBytes($GameExe)
-    $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
-    $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
-    if ($machine -eq 0x014C) {
+    if ($CaptureMode -eq 'auto') {
+        $CaptureMode = if ([IO.Path]::GetFileName($GameExe) -eq 'gta-vc.exe') { 'dx8' } else { 'game' }
+        if (Test-Path -LiteralPath $dstIni) {
+            $games = @{}
+            foreach ($line in Get-Content -LiteralPath $dstIni -Encoding UTF8) {
+                if ($line -match '^\s*game([0-7])_(exe|capture)\s*=\s*(.*?)\s*$') {
+                    $games[$Matches[1] + $Matches[2]] = $Matches[3]
+                }
+            }
+            foreach ($slot in 0..7) {
+                $mode = $games["${slot}capture"]
+                if ($games["${slot}exe"] -eq $GameExe -and $mode -in 'game','window','dx8','dx11') {
+                    $CaptureMode = $mode
+                    break
+                }
+            }
+        }
+    }
+    if ($CaptureMode -in 'dx8','dx11') {
+        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($GameExe))
+        try {
+            $reader.BaseStream.Position = 0x3C
+            $reader.BaseStream.Position = $reader.ReadInt32()
+            if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid game executable' }
+            $machine = $reader.ReadUInt16()
+        } finally { $reader.Dispose() }
+        if (($CaptureMode -eq 'dx8' -and $machine -ne 0x014C) -or
+            ($CaptureMode -eq 'dx11' -and $machine -ne 0x8664)) {
+            throw "Incompatible CPU architecture for $CaptureMode"
+        }
+    }
+    if ($CaptureMode -eq 'dx8') {
         Write-Host "Installing 32-bit DX8 proxies (d3d8.dll, dinput8.dll) -> $gameDir" -ForegroundColor Yellow
         Copy-Item -LiteralPath (Join-Path $build "d3d8.dll") -Destination (Join-Path $gameDir "d3d8.dll") -Force
         Copy-Item -LiteralPath (Join-Path $build "dinput8.dll") -Destination (Join-Path $gameDir "dinput8.dll") -Force
-    } else {
+    } elseif ($CaptureMode -eq 'dx11') {
         Write-Host "Installing 64-bit DX11 proxy (dxgi.dll) -> $gameDir" -ForegroundColor Yellow
         Copy-Item -LiteralPath (Join-Path $build "dxgi.dll") -Destination (Join-Path $gameDir "dxgi.dll") -Force
+    } else {
+        Write-Host "Window capture selected. No proxy DLLs needed. Manage the game entry in ViceBoxLauncher.exe." -ForegroundColor Gray
     }
 }
 
 Write-Host ""
-Write-Host "Done! Use build\ViceBoxLauncher.exe to manage games, language, settings, and enable/disable the mod." -ForegroundColor Green
+Write-Host "Done! TikTok & YouTube are now installed on Jason's phone (and 3D TV console is ready)." -ForegroundColor Green
+Write-Host "Use build\ViceBoxLauncher.exe to manage games, phone proxy/settings, language, and enable/disable the mod." -ForegroundColor Gray

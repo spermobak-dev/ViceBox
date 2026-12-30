@@ -160,12 +160,15 @@ public partial class MainWindow : Window
         BtnEditSave.Content = _loc.T("btn_save_game");
         BtnEditCancel.Content = _loc.T("btn_cancel");
 
-        int prevEngine = CmbEditEngine.SelectedIndex;
-        CmbEditEngine.Items.Clear();
-        CmbEditEngine.Items.Add(_loc.T("engine_dx8"));
-        CmbEditEngine.Items.Add(_loc.T("engine_dx11"));
-        CmbEditEngine.Items.Add(_loc.T("engine_window"));
-        CmbEditEngine.SelectedIndex = prevEngine >= 0 ? Math.Min(prevEngine, 2) : 1;
+        var prevEngine = CmbEditEngine.SelectedValue;
+        CmbEditEngine.ItemsSource = new Dictionary<ProxyKind, string>
+        {
+            [ProxyKind.GameCapture] = _loc.T("engine_game"),
+            [ProxyKind.DirectX8_x86] = _loc.T("engine_dx8"),
+            [ProxyKind.DirectX11_x64] = _loc.T("engine_dx11"),
+            [ProxyKind.WindowCapture] = _loc.T("engine_window")
+        };
+        CmbEditEngine.SelectedValue = prevEngine ?? ProxyKind.GameCapture;
 
         // Settings
         LblSecDisplayTitle.Text = _loc.T("sec_display_title");
@@ -189,6 +192,16 @@ public partial class MainWindow : Window
         LblKeyMode3d.Text = _loc.T("key_mode3d");
         BtnResetKeys.Content = _loc.T("btn_reset_keys");
         BtnSaveSettings.Content = _loc.T("btn_save_settings");
+
+        // Phone section (VicePhone)
+        LblSecPhoneTitle.Text = _loc.T("sec_phone_title");
+        LblSecPhoneDesc.Text = _loc.T("sec_phone_desc");
+        LblPhoneEnabled.Text = _loc.T("lbl_phone_enabled");
+        LblPhoneYtMode.Text = _loc.T("lbl_phone_yt_mode");
+        LblPhoneProxy.Text = _loc.T("lbl_phone_proxy");
+        LblPhoneHints.Text = _loc.T("lbl_phone_hints");
+        LblPhoneGpu.Text = _loc.T("lbl_phone_gpu");
+        LblPhoneMouseKey.Text = _loc.T("lbl_phone_mouse_key");
 
         PopulateSettingsCombos();
         UpdateProcessAndStatusBadges();
@@ -252,6 +265,15 @@ public partial class MainWindow : Window
         ChkFastBink.IsChecked = _cfg.FastBinkPath != 0;
         ChkScanlines.IsChecked = _cfg.Scanlines != 0;
 
+        ChkPhoneEnabled.IsChecked = _cfg.Phone.Enabled;
+        CmbPhoneYtMode.Items.Clear();
+        CmbPhoneYtMode.Items.Add(_loc.T("phone_yt_shorts"));
+        CmbPhoneYtMode.Items.Add(_loc.T("phone_yt_full"));
+        CmbPhoneYtMode.SelectedIndex = _cfg.Phone.YoutubeStartShorts != 0 ? 0 : 1;
+        TxtPhoneProxy.Text = _cfg.Phone.ProxyServer ?? "";
+        ChkPhoneHints.IsChecked = _cfg.Phone.ShowHints != 0;
+        ChkPhoneGpu.IsChecked = _cfg.Phone.UseGpu != 0;
+
         _isInitializing = prevInit;
     }
 
@@ -288,6 +310,12 @@ public partial class MainWindow : Window
         _cfg.BlockNativeTvGames = ChkBlockNative.IsChecked == true ? 1 : 0;
         _cfg.FastBinkPath = ChkFastBink.IsChecked == true ? 1 : 0;
         _cfg.Scanlines = ChkScanlines.IsChecked == true ? 1 : 0;
+
+        _cfg.Phone.Enabled = ChkPhoneEnabled.IsChecked == true;
+        _cfg.Phone.YoutubeStartShorts = CmbPhoneYtMode.SelectedIndex == 0 ? 1 : 0;
+        _cfg.Phone.ProxyServer = TxtPhoneProxy.Text.Trim();
+        _cfg.Phone.ShowHints = ChkPhoneHints.IsChecked == true ? 1 : 0;
+        _cfg.Phone.UseGpu = ChkPhoneGpu.IsChecked == true ? 1 : 0;
     }
 
     private void RefreshAllUi()
@@ -428,7 +456,7 @@ public partial class MainWindow : Window
             bool isDef = i == _cfg.ActiveGameIdx;
             bool exists = g.ExeExists;
             bool proxyOk = exists && _mgr.IsProxyInstalledForGame(g);
-            var kind = g.ProxyKind == ProxyKind.Auto ? ModManagerService.DetectProxyKind(g.ExePath) : g.ProxyKind;
+            var kind = g.Capture;
 
             // Editorial horizontal row with 1px bottom hairline divider (zero boxed card walls or pill badges)
             var row = new Border
@@ -497,6 +525,7 @@ public partial class MainWindow : Window
             {
                 ProxyKind.DirectX8_x86 => "DirectX 8 (32-bit)",
                 ProxyKind.WindowCapture => "Window Capture",
+                ProxyKind.GameCapture => _loc.T("engine_game"),
                 _ => "DirectX 11 (64-bit)"
             };
 
@@ -526,7 +555,7 @@ public partial class MainWindow : Window
             {
                 metaLine.Children.Add(new TextBlock
                 {
-                    Text = _loc.T("proxy_ok"),
+                    Text = _loc.T(g.RequiresProxy ? "proxy_ok" : "no_proxy"),
                     Foreground = (Brush)FindResource("StatusOk"),
                     FontSize = 13
                 });
@@ -904,8 +933,7 @@ public partial class MainWindow : Window
         TxtEditSub.Text = autoItem.Subtitle;
         TxtEditExe.Text = autoItem.ExePath;
         TxtEditArgs.Text = autoItem.Arguments;
-        CmbEditEngine.SelectedIndex = autoItem.ProxyKind == ProxyKind.DirectX8_x86 ? 0
-            : (autoItem.ProxyKind == ProxyKind.WindowCapture ? 2 : 1);
+        CmbEditEngine.SelectedValue = autoItem.Capture;
         PanelGameEditor.Visibility = Visibility.Visible;
     }
 
@@ -918,9 +946,7 @@ public partial class MainWindow : Window
         TxtEditSub.Text = g.Subtitle;
         TxtEditExe.Text = g.ExePath;
         TxtEditArgs.Text = g.Arguments;
-        var kind = g.ProxyKind == ProxyKind.Auto ? ModManagerService.DetectProxyKind(g.ExePath) : g.ProxyKind;
-        CmbEditEngine.SelectedIndex = kind == ProxyKind.DirectX8_x86 ? 0
-            : (kind == ProxyKind.WindowCapture ? 2 : 1);
+        CmbEditEngine.SelectedValue = g.Capture;
         PanelGameEditor.Visibility = Visibility.Visible;
     }
 
@@ -933,8 +959,7 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(TxtEditName.Text)) TxtEditName.Text = auto.Name;
         if (string.IsNullOrWhiteSpace(TxtEditSub.Text)) TxtEditSub.Text = auto.Subtitle;
         if (string.IsNullOrWhiteSpace(TxtEditArgs.Text)) TxtEditArgs.Text = auto.Arguments;
-        CmbEditEngine.SelectedIndex = auto.ProxyKind == ProxyKind.DirectX8_x86 ? 0
-            : (auto.ProxyKind == ProxyKind.WindowCapture ? 2 : 1);
+        CmbEditEngine.SelectedValue = auto.Capture;
     }
 
     private void BtnEditCancel_Click(object sender, RoutedEventArgs e)
@@ -953,13 +978,12 @@ public partial class MainWindow : Window
             Subtitle = TxtEditSub.Text.Trim(),
             ExePath = exe,
             Arguments = TxtEditArgs.Text.Trim(),
-            ProxyKind = CmbEditEngine.SelectedIndex switch
-            {
-                0 => ProxyKind.DirectX8_x86,
-                2 => ProxyKind.WindowCapture,
-                _ => ProxyKind.DirectX11_x64
-            }
+            ProxyKind = CmbEditEngine.SelectedValue is ProxyKind mode ? mode : ProxyKind.GameCapture
         };
+
+        if (item.ProxyKind == ProxyKind.GameCapture &&
+            item.Subtitle is "DirectX 8  •  32-bit" or "DirectX 11  •  64-bit" or "Unity DX11  •  64-bit")
+            item.Subtitle = "Game Capture  •  Windows";
 
         if (_editingGameIndex < 0)
             _cfg.Games.Add(item);
@@ -981,7 +1005,7 @@ public partial class MainWindow : Window
     {
         if (idx < 0 || idx >= _cfg.Games.Count) return;
         var g = _cfg.Games[idx];
-        if (g.ExeExists && _mgr.IsProxyInstalledForGame(g))
+        if (g.ExeExists && g.RequiresProxy && _mgr.IsProxyInstalledForGame(g))
         {
             var r = MessageBox.Show(_loc.T("msg_remove_proxy_ask"), _loc.T("dlg_confirm_title"),
                 MessageBoxButton.YesNo, MessageBoxImage.Question);
@@ -1059,6 +1083,11 @@ public partial class MainWindow : Window
 
     private void AssignHotkey(int slot, uint newVk)
     {
+        if (slot == 5)
+        {
+            _cfg.Phone.MouseKey = (int)newVk;
+            return;
+        }
         uint[] cur = { _cfg.KeyToggleVc, _cfg.KeyMenu, _cfg.KeyMode3d, _cfg.KeyStopVc, _cfg.KeyFullscreen };
         uint oldVk = cur[slot];
         for (int i = 0; i < 5; i++)
@@ -1081,6 +1110,7 @@ public partial class MainWindow : Window
         _cfg.KeyMode3d = 34;      // PgDn
         _cfg.KeyStopVc = 35;      // End
         _cfg.KeyFullscreen = 33;  // PgUp
+        _cfg.Phone.MouseKey = 0x76; // F7
         RefreshKeyButtons();
         SaveConfigIfValid();
         ShowToast(_loc.T("msg_saved_ok"));
@@ -1094,6 +1124,7 @@ public partial class MainWindow : Window
         SetKeyBtn(BtnKeyMode3d, 2, _cfg.KeyMode3d);
         SetKeyBtn(BtnKeyStop, 3, _cfg.KeyStopVc);
         SetKeyBtn(BtnKeyFullscreen, 4, _cfg.KeyFullscreen);
+        if (BtnPhoneMouseKey != null) SetKeyBtn(BtnPhoneMouseKey, 5, (uint)_cfg.Phone.MouseKey);
     }
 
     private void SetKeyBtn(Button btn, int slot, uint vk)

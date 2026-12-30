@@ -9,7 +9,7 @@
     <AssemblyName>ViceBoxLauncher</AssemblyName>
     <RootNamespace>ViceBoxLauncher</RootNamespace>
     <ApplicationIcon>Assets\vicebox.ico</ApplicationIcon>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <Product>ViceBox — GTA VI 3D TV Console Launcher</Product>
     <Description>Modern GUI launcher and mod manager for running PC games on Jason's 3D TV in GTA VI (VODKA + VISE).</Description>
   </PropertyGroup>
